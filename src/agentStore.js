@@ -1,11 +1,17 @@
 const Database = require('better-sqlite3');
+const crypto = require('crypto');
 
 class AgentStore {
   constructor(filePath) {
     this.db = new Database(filePath);
     this.db.pragma('journal_mode = WAL');
+    this.db.pragma('synchronous = NORMAL');
     this.db.pragma('foreign_keys = ON');
+    this.db.pragma('temp_store = MEMORY');
+    this.db.pragma('cache_size = -4000'); // ~4 MB page cache, bounded
     this.migrate();
+    this._stmts = {};
+    this.prepareStatements();
   }
 
   migrate() {
@@ -55,128 +61,185 @@ class AgentStore {
         timestamp TEXT NOT NULL
       );
     `);
+    this.pruneAuditLogs();
+  }
+
+  // Keep the audit trail bounded so the SQLite file (and its WAL) doesn't grow
+  // without limit across long-running sessions. Trims to the newest 2000 rows.
+  pruneAuditLogs(maxRows = 2000) {
+    try {
+      const { count } = this.db
+        .prepare('SELECT COUNT(*) AS count FROM AuditLogs')
+        .get();
+      if (count > maxRows) {
+        this.db
+          .prepare(`DELETE FROM AuditLogs WHERE rowid NOT IN (
+            SELECT rowid FROM AuditLogs ORDER BY timestamp DESC LIMIT ?)`)
+          .run(maxRows);
+      }
+    } catch {
+      // Pruning is best-effort; never block startup on it.
+    }
   }
 
   uuid() {
-    return require('crypto').randomUUID();
+    return crypto.randomUUID();
   }
 
   now() {
     return new Date().toISOString();
   }
 
+  // Compile every statement once. better-sqlite3 statements are reusable and
+  // re-preparing them on each call (as the old code did) churns CPU/memory.
+  prepareStatements() {
+    const s = this._stmts;
+    s.listProjects = this.db.prepare('SELECT * FROM Projects ORDER BY createdAt DESC');
+    s.insertProject = this.db.prepare('INSERT INTO Projects (id,name,workspacePath,createdAt) VALUES (?,?,?,?)');
+    s.getProject = this.db.prepare('SELECT * FROM Projects WHERE id=?');
+    s.getProjectByPath = this.db.prepare('SELECT * FROM Projects WHERE workspacePath=?');
+    s.deleteProject = this.db.prepare('DELETE FROM Projects WHERE id=?');
+
+    s.insertSession = this.db.prepare(`INSERT INTO AgentSessions (id,projectId,claudeSessionId,status,createdAt,updatedAt)
+      VALUES (?,?,?,?,?,?)`);
+    s.getSession = this.db.prepare('SELECT * FROM AgentSessions WHERE id=?');
+    s.listSessions = this.db.prepare('SELECT * FROM AgentSessions WHERE projectId=? ORDER BY createdAt DESC');
+    s.updateSessionClaudeId = this.db.prepare('UPDATE AgentSessions SET claudeSessionId=?,updatedAt=? WHERE id=?');
+    s.updateSessionStatus = this.db.prepare('UPDATE AgentSessions SET status=?,updatedAt=? WHERE id=?');
+    s.updateSessionBoth = this.db.prepare('UPDATE AgentSessions SET claudeSessionId=?,status=?,updatedAt=? WHERE id=?');
+
+    s.insertTask = this.db.prepare(`INSERT INTO AgentTasks (id,sessionId,prompt,status,startedAt,completedAt,error)
+      VALUES (?,?,?, 'QUEUED',?,?,NULL)`);
+    s.getTask = this.db.prepare('SELECT * FROM AgentTasks WHERE id=?');
+    s.listTasksBySession = this.db.prepare('SELECT * FROM AgentTasks WHERE sessionId=? ORDER BY startedAt DESC');
+    s.listTasksAll = this.db.prepare('SELECT * FROM AgentTasks ORDER BY startedAt DESC LIMIT 100');
+    s.updateTaskStatus = this.db.prepare('UPDATE AgentTasks SET status=? WHERE id=?');
+    s.updateTaskStarted = this.db.prepare('UPDATE AgentTasks SET status=?,startedAt=? WHERE id=?');
+    s.updateTaskCompleted = this.db.prepare('UPDATE AgentTasks SET status=?,completedAt=?,error=? WHERE id=?');
+
+    s.insertApproval = this.db.prepare(`INSERT INTO ApprovalRequests (id,taskId,sessionId,toolName,input,status,createdAt,resolvedAt)
+      VALUES (?,?,?,?,?,'PENDING',?,NULL)`);
+    s.getApproval = this.db.prepare('SELECT * FROM ApprovalRequests WHERE id=?');
+    s.resolveApproval = this.db.prepare('UPDATE ApprovalRequests SET status=?,resolvedAt=? WHERE id=?');
+    s.expireApprovals = this.db.prepare(`UPDATE ApprovalRequests SET status='TIMEOUT',resolvedAt=?
+      WHERE taskId=? AND status='PENDING'`);
+
+    s.insertAudit = this.db.prepare('INSERT INTO AuditLogs (id,taskId,event,details,timestamp) VALUES (?,?,?,?,?)');
+  }
+
   listProjects() {
-    return this.db.prepare('SELECT * FROM Projects ORDER BY createdAt DESC').all();
+    return this._stmts.listProjects.all();
   }
 
   addProject(name, workspacePath) {
     const id = this.uuid();
     const now = this.now();
-    this.db.prepare('INSERT INTO Projects (id,name,workspacePath,createdAt) VALUES (?,?,?,?)')
-      .run(id, name, workspacePath, now);
+    this._stmts.insertProject.run(id, name, workspacePath, now);
     return this.getProject(id);
   }
 
   getProject(id) {
-    return this.db.prepare('SELECT * FROM Projects WHERE id=?').get(id);
+    return this._stmts.getProject.get(id);
   }
 
   getProjectByPath(workspacePath) {
-    return this.db.prepare('SELECT * FROM Projects WHERE workspacePath=?').get(workspacePath);
+    return this._stmts.getProjectByPath.get(workspacePath);
   }
 
   deleteProject(id) {
-    this.db.prepare('DELETE FROM Projects WHERE id=?').run(id);
+    this._stmts.deleteProject.run(id);
   }
 
   createSession(projectId, claudeSessionId = null) {
     const id = this.uuid();
     const now = this.now();
-    this.db.prepare(`INSERT INTO AgentSessions (id,projectId,claudeSessionId,status,createdAt,updatedAt)
-      VALUES (?,?,?,?,?,?)`).run(id, projectId, claudeSessionId, 'IDLE', now, now);
+    this._stmts.insertSession.run(id, projectId, claudeSessionId, 'IDLE', now, now);
     return this.getSession(id);
   }
 
   getSession(id) {
-    return this.db.prepare('SELECT * FROM AgentSessions WHERE id=?').get(id);
+    return this._stmts.getSession.get(id);
   }
 
   listSessions(projectId) {
-    return this.db.prepare('SELECT * FROM AgentSessions WHERE projectId=? ORDER BY createdAt DESC').all(projectId);
+    return this._stmts.listSessions.all(projectId);
   }
 
   updateSession(id, changes) {
-    const allowed = ['claudeSessionId', 'status'];
-    const entries = Object.entries(changes).filter(([key]) => allowed.includes(key));
-    if (!entries.length) return this.getSession(id);
-    const sets = entries.map(([key]) => `${key}=?`).join(',');
-    const values = entries.map(([, value]) => value);
-    this.db.prepare(`UPDATE AgentSessions SET ${sets},updatedAt=? WHERE id=?`).run(...values, this.now(), id);
+    const now = this.now();
+    const hasClaude = Object.prototype.hasOwnProperty.call(changes, 'claudeSessionId');
+    const hasStatus = Object.prototype.hasOwnProperty.call(changes, 'status');
+    if (hasClaude && hasStatus) {
+      this._stmts.updateSessionBoth.run(changes.claudeSessionId, changes.status, now, id);
+    } else if (hasClaude) {
+      this._stmts.updateSessionClaudeId.run(changes.claudeSessionId, now, id);
+    } else if (hasStatus) {
+      this._stmts.updateSessionStatus.run(changes.status, now, id);
+    }
     return this.getSession(id);
   }
 
   createTask(sessionId, prompt) {
     const id = this.uuid();
     const now = this.now();
-    this.db.prepare(`INSERT INTO AgentTasks (id,sessionId,prompt,status,startedAt,completedAt,error)
-      VALUES (?,?,?, 'QUEUED',?,?,NULL)`).run(id, sessionId, prompt, now, null);
+    this._stmts.insertTask.run(id, sessionId, prompt, now, null);
     return this.getTask(id);
   }
 
   getTask(id) {
-    return this.db.prepare('SELECT * FROM AgentTasks WHERE id=?').get(id);
+    return this._stmts.getTask.get(id);
   }
 
   updateTask(id, changes) {
-    const allowed = ['status', 'startedAt', 'completedAt', 'error'];
-    const entries = Object.entries(changes).filter(([key]) => allowed.includes(key));
-    if (!entries.length) return this.getTask(id);
-    const sets = entries.map(([key]) => `${key}=?`).join(',');
-    const values = entries.map(([, value]) => value);
-    this.db.prepare(`UPDATE AgentTasks SET ${sets} WHERE id=?`).run(...values, id);
+    const hasStatus = Object.prototype.hasOwnProperty.call(changes, 'status');
+    const hasStarted = Object.prototype.hasOwnProperty.call(changes, 'startedAt');
+    const hasCompleted = Object.prototype.hasOwnProperty.call(changes, 'completedAt');
+
+    if (hasStarted && hasStatus && !hasCompleted) {
+      this._stmts.updateTaskStarted.run(changes.status, changes.startedAt, id);
+    } else if (hasCompleted && hasStatus) {
+      this._stmts.updateTaskCompleted.run(changes.status, changes.completedAt, changes.error ?? null, id);
+    } else if (hasStatus) {
+      this._stmts.updateTaskStatus.run(changes.status, id);
+    }
     return this.getTask(id);
   }
 
   listTasks(sessionId) {
-    const sql = sessionId
-      ? 'SELECT * FROM AgentTasks WHERE sessionId=? ORDER BY startedAt DESC'
-      : 'SELECT * FROM AgentTasks ORDER BY startedAt DESC LIMIT 100';
     return sessionId
-      ? this.db.prepare(sql).all(sessionId)
-      : this.db.prepare(sql).all();
+      ? this._stmts.listTasksBySession.all(sessionId)
+      : this._stmts.listTasksAll.all();
   }
 
   createApproval(taskId, sessionId, toolName, input) {
     const id = this.uuid();
     const now = this.now();
-    this.db.prepare(`INSERT INTO ApprovalRequests (id,taskId,sessionId,toolName,input,status,createdAt,resolvedAt)
-      VALUES (?,?,?,?,?,'PENDING',?,NULL)`).run(id, taskId, sessionId, toolName, JSON.stringify(input), now);
+    this._stmts.insertApproval.run(id, taskId, sessionId, toolName, JSON.stringify(input), now);
     return this.getApproval(id);
   }
 
   getApproval(id) {
-    return this.db.prepare('SELECT * FROM ApprovalRequests WHERE id=?').get(id);
+    return this._stmts.getApproval.get(id);
   }
 
   resolveApproval(id, status) {
-    this.db.prepare('UPDATE ApprovalRequests SET status=?,resolvedAt=? WHERE id=?').run(status, this.now(), id);
+    this._stmts.resolveApproval.run(status, this.now(), id);
     return this.getApproval(id);
   }
 
   expireApprovals(taskId) {
-    this.db.prepare(`UPDATE ApprovalRequests SET status='TIMEOUT',resolvedAt=?
-      WHERE taskId=? AND status='PENDING'`).run(this.now(), taskId);
+    this._stmts.expireApprovals.run(this.now(), taskId);
   }
 
   audit(taskId, event, details = {}) {
     const id = this.uuid();
     // Audit intentionally stores only summary fields, never credentials or secrets.
     const safeDetails = JSON.stringify(details);
-    this.db.prepare('INSERT INTO AuditLogs (id,taskId,event,details,timestamp) VALUES (?,?,?,?,?)')
-      .run(id, taskId, event, safeDetails.slice(0, 10000), this.now());
+    this._stmts.insertAudit.run(id, taskId, event, safeDetails.slice(0, 10000), this.now());
   }
 
   close() {
+    this._stmts = {};
     this.db.close();
   }
 }

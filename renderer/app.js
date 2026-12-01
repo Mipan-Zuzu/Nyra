@@ -9,14 +9,40 @@ import { marked } from '../node_modules/marked/lib/marked.esm.js';
 // ─── Scene setup ─────────────────────────────────────────────────────────────
 
 const canvas = document.getElementById('vrm-canvas');
+
+// ─── DOM cache ───────────────────────────────────────────────────────────────
+// Query the DOM once instead of on every state change / message render.
+const $ = (id) => document.getElementById(id);
+const dom = {
+  statusIndicator: $('status-indicator'),
+  statusText: $('status-text'),
+  btnMic: $('btn-mic'),
+  chatHistory: $('chat-history'),
+  textInput: $('text-input'),
+  btnSend: $('btn-send'),
+  btnThinking: $('btn-thinking'),
+  thinkingLabel: $('thinking-label'),
+  thinkingMenu: $('thinking-menu'),
+  btnClose: $('btn-close'),
+  btnMinimize: $('btn-minimize'),
+};
+
 const renderer = new THREE.WebGLRenderer({
   canvas,
   alpha: true,
   antialias: true,
+  // Keep the WebGL context on the integrated GPU path and avoid retaining
+  // the drawing buffer after present — both cut VRAM/RAM usage.
+  powerPreference: 'default',
+  preserveDrawingBuffer: false,
+  stencil: false,
+  depth: true,
 });
 
 renderer.setSize(550, 400);
-renderer.setPixelRatio(window.devicePixelRatio);
+// Cap the device pixel ratio: a 3x retina framebuffer is 9x the pixels (and
+// VRAM) of a 1x one, which is the single biggest cost of the 3D view.
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
 renderer.setClearColor(0x000000, 0);
 
 const scene = new THREE.Scene();
@@ -81,6 +107,15 @@ loader.load(
   (gltf) => {
     vrm = gltf.userData.vrm;
 
+    // Standard VRM optimization: drop vertices that no face references. This
+    // shrinks the morph-target textures and per-mesh buffers, which is a large
+    // VRAM/RAM win on models that ship redundant vertices.
+    try {
+      VRMUtils.removeUnnecessaryVertices(vrm.scene);
+    } catch (err) {
+      console.warn('[VRM] removeUnnecessaryVertices skipped:', err.message);
+    }
+
     VRMUtils.rotateVRM0(vrm);
     vrm.scene.scale.setScalar(1.2);
     scene.add(vrm.scene);
@@ -117,24 +152,36 @@ loader.load(
 );
 
 // ─── Idle animation: eye blinking ────────────────────────────────────────────
+// Blink is driven by the main animation loop (time-based) instead of a chain
+// of setTimeout()s — no timers created per blink, no drift, and it pauses
+// automatically when the window is hidden (background throttling).
 
-function scheduleBlink() {
-  const delay = 3000 + Math.random() * 1500;
+let blinkPhase = -1; // -1 = idle, else seconds since blink started
+let nextBlinkAt = 3.0;
 
-  setTimeout(() => {
-    doBlink();
-    scheduleBlink();
-  }, delay);
-}
+function updateBlink(elapsed, delta) {
+  const exp = vrm?.expressionManager;
+  if (!exp) return;
 
-function doBlink() {
-  if (!vrm?.expressionManager) return;
+  if (blinkPhase < 0) {
+    if (elapsed >= nextBlinkAt) {
+      blinkPhase = 0;
+    } else {
+      return;
+    }
+  }
 
-  const exp = vrm.expressionManager;
+  blinkPhase += delta;
 
-  exp.setValue('blink', 1);
-  setTimeout(() => exp.setValue('blink', 0.4), 90);
-  setTimeout(() => exp.setValue('blink', 0), 160);
+  if (blinkPhase < 0.09) {
+    exp.setValue('blink', 1);
+  } else if (blinkPhase < 0.16) {
+    exp.setValue('blink', 0.4);
+  } else {
+    exp.setValue('blink', 0);
+    blinkPhase = -1;
+    nextBlinkAt = elapsed + 3.0 + Math.random() * 1.5;
+  }
 }
 
 // ─── Cat ear twitch: telinga kucing bergerak setiap beberapa detik ──────────
@@ -259,7 +306,7 @@ function updateEarTwitch(elapsed) {
   }
 }
 
-scheduleBlink();
+// Blink scheduling is handled inside the animation loop (updateBlink).
 
 // ─── Gesture poses ───────────────────────────────────────────────────────────
 
@@ -430,39 +477,20 @@ function applyGesturePose(poseName, lerpFactor = 0.08) {
     gestureBlend,
   );
 
-  const target = {
-    leftArm: { ...pose.leftArm },
-    rightArm: { ...pose.rightArm },
-    leftLowerArm: { ...pose.leftLowerArm },
-    rightLowerArm: { ...pose.rightLowerArm },
-  };
+  // Blend directly from the pose objects — no per-frame spread clones and no
+  // closure allocation (this runs 60x/second in the render loop).
+  blendBoneRotation(boneLeftArm, pose.leftArm, transitionFactor);
+  blendBoneRotation(boneRightArm, pose.rightArm, transitionFactor);
+  blendBoneRotation(boneLeftLowerArm, pose.leftLowerArm, transitionFactor);
+  blendBoneRotation(boneRightLowerArm, pose.rightLowerArm, transitionFactor);
+}
 
-  const blendRotation = (bone, rotation) => {
-    if (!bone) return;
+function blendBoneRotation(bone, rotation, factor) {
+  if (!bone) return;
 
-    bone.rotation.x = THREE.MathUtils.lerp(
-      bone.rotation.x,
-      rotation.x,
-      transitionFactor,
-    );
-
-    bone.rotation.y = THREE.MathUtils.lerp(
-      bone.rotation.y,
-      rotation.y,
-      transitionFactor,
-    );
-
-    bone.rotation.z = THREE.MathUtils.lerp(
-      bone.rotation.z,
-      rotation.z,
-      transitionFactor,
-    );
-  };
-
-  blendRotation(boneLeftArm, target.leftArm);
-  blendRotation(boneRightArm, target.rightArm);
-  blendRotation(boneLeftLowerArm, target.leftLowerArm);
-  blendRotation(boneRightLowerArm, target.rightLowerArm);
+  bone.rotation.x = THREE.MathUtils.lerp(bone.rotation.x, rotation.x, factor);
+  bone.rotation.y = THREE.MathUtils.lerp(bone.rotation.y, rotation.y, factor);
+  bone.rotation.z = THREE.MathUtils.lerp(bone.rotation.z, rotation.z, factor);
 }
 
 // ─── Head actions: nod & shake ───────────────────────────────────────────────
@@ -554,19 +582,34 @@ const stateReaction = {
 
 // ─── Eye tracking ────────────────────────────────────────────────────────────
 
-const chatPanelEl = document.getElementById('chat-history');
+const chatPanelEl = dom.chatHistory;
 const _gazePos = new THREE.Vector3();
 const _gazeDir = new THREE.Vector3();
+const _gazeFallback = new THREE.Vector3();
+
+// getBoundingClientRect() forces a synchronous layout. During speaking this
+// was called every frame; neither the canvas nor the chat panel moves, so
+// cache them briefly.
+let _chatRect = null;
+let _canvasRect = null;
+let _rectsAt = -Infinity;
+const RECT_TTL_MS = 250;
 
 function gazePosFromElement(el, out, depth = 1.2) {
   if (!el) {
     return out
       .copy(camera.position)
-      .add(new THREE.Vector3(0, 0, -depth));
+      .add(_gazeFallback.set(0, 0, -depth));
   }
 
-  const cr = canvas.getBoundingClientRect();
-  const r = el.getBoundingClientRect();
+  const now = performance.now();
+  if (!_chatRect || !_canvasRect || now - _rectsAt > RECT_TTL_MS) {
+    _chatRect = el.getBoundingClientRect();
+    _canvasRect = canvas.getBoundingClientRect();
+    _rectsAt = now;
+  }
+  const cr = _canvasRect;
+  const r = _chatRect;
 
   const nx =
     (((r.left + r.width / 2) - cr.left) / cr.width) * 2 - 1;
@@ -655,21 +698,17 @@ function detectLookExpressions(vrmObj) {
 function setThinkingStep(label = null) {
   thinkingStep = label;
 
-  if (appState === 'thinking') {
-    const statusText = document.getElementById('status-text');
-
-    if (statusText) {
-      statusText.textContent = label || 'berpikir…';
-    }
+  if (appState === 'thinking' && dom.statusText) {
+    dom.statusText.textContent = label || 'berpikir…';
   }
 }
 
 function setState(state) {
   appState = state;
 
-  const indicator = document.getElementById('status-indicator');
-  const statusText = document.getElementById('status-text');
-  const btnMic = document.getElementById('btn-mic');
+  const indicator = dom.statusIndicator;
+  const statusText = dom.statusText;
+  const btnMic = dom.btnMic;
 
   switch (state) {
     case 'listening':
@@ -712,6 +751,15 @@ function setState(state) {
 // ─── Chat history ─────────────────────────────────────────────────────────────
 
 const MAX_HISTORY = 12;
+// Cap visible chat bubbles; older ones are removed from the DOM (the capped
+// conversationHistory array already limits what is sent to the LLM).
+const MAX_CHAT_BUBBLES = 60;
+
+// Hoisted so markdown rendering and sanitization don't rebuild regexes/options
+// for every message.
+const MARKED_OPTIONS = { gfm: true, breaks: true };
+const ON_ATTR_RE = /^on/i;
+const JS_URL_RE = /^\s*javascript:/i;
 const conversationHistory = [];
 
 function parseTranslation(text) {
@@ -747,7 +795,7 @@ function addMessage(role, text, translation = null) {
     conversationHistory.shift();
   }
 
-  const history = document.getElementById('chat-history');
+  const history = dom.chatHistory;
   const bubble = document.createElement('div');
 
   bubble.className = `msg ${role}`;
@@ -758,14 +806,20 @@ function addMessage(role, text, translation = null) {
   if (role === 'assistant') {
     mainLine.classList.add('markdown');
     const template = document.createElement('template');
-    template.innerHTML = marked.parse(mainText, { gfm: true, breaks: true });
+    template.innerHTML = marked.parse(mainText, MARKED_OPTIONS);
 
     // Sanitize rendered HTML before placing it in the Electron page.
     template.content.querySelectorAll('script, style, iframe, object, embed').forEach((node) => node.remove());
+    // Iterate attributes without spreading to a new array on every node.
     template.content.querySelectorAll('*').forEach((node) => {
-      for (const attr of [...node.attributes]) {
-        if (/^on/i.test(attr.name)) node.removeAttribute(attr.name);
-        if ((attr.name === 'href' || attr.name === 'src') && /^\s*javascript:/i.test(attr.value)) {
+      const attrs = node.attributes;
+      for (let i = attrs.length - 1; i >= 0; i--) {
+        const attr = attrs[i];
+        if (ON_ATTR_RE.test(attr.name)) node.removeAttribute(attr.name);
+        else if (
+          (attr.name === 'href' || attr.name === 'src') &&
+          JS_URL_RE.test(attr.value)
+        ) {
           node.removeAttribute(attr.name);
         }
       }
@@ -786,42 +840,196 @@ function addMessage(role, text, translation = null) {
     bubble.appendChild(translationLine);
   }
 
-  if (progressBubbleEl?.parentNode) {
-    history.insertBefore(bubble, progressBubbleEl);
+  const anchor = getProgressAnchorEl(history);
+  if (anchor) {
+    history.insertBefore(bubble, anchor);
   } else {
     history.appendChild(bubble);
   }
+
+  // Trim old bubbles so the chat DOM doesn't grow without bound over a long
+  // session (every node kept is retained memory + layout cost).
+  while (history.childElementCount > MAX_CHAT_BUBBLES) {
+    const first = history.firstElementChild;
+    if (
+      !first ||
+      first === progressBubbleEl ||
+      first === tokenUsageBubbleEl ||
+      first === approvalBubbleEl
+    ) {
+      break;
+    }
+    first.remove();
+  }
+
   history.scrollTop = history.scrollHeight;
 }
 
 // ─── Progress bubble ──────────────────────────────────────────────────────────
 
 let progressBubbleEl = null;
+let tokenUsageBubbleEl = null;
+let _lastProgressLabel = null;
+let _lastTokenUsageText = null;
+let _baseProgressLabel = '';
+
+let claudeRunStartedAt = null;
+let claudeRunTimer = null;
+let claudeLatestUsage = null;
+
+function getProgressAnchorEl(history) {
+  if (tokenUsageBubbleEl?.parentNode === history) return tokenUsageBubbleEl;
+  if (progressBubbleEl?.parentNode === history) return progressBubbleEl;
+  return null;
+}
+
+function formatRealtimeTokenUsage(usage) {
+  const inTok = Number(usage?.inputTokens) || 0;
+  const outTok = Number(usage?.outputTokens) || 0;
+  return `( ↓ ${outTok.toLocaleString('id-ID')} tokens )`;
+}
+
+function showTokenUsage(usage) {
+  const history = dom.chatHistory;
+  if (!history) return;
+  const text = formatRealtimeTokenUsage(usage);
+
+  if (!tokenUsageBubbleEl) {
+    tokenUsageBubbleEl = document.createElement('div');
+    tokenUsageBubbleEl.className = 'msg token-usage';
+    _lastTokenUsageText = null;
+  }
+
+  if (text !== _lastTokenUsageText) {
+    tokenUsageBubbleEl.textContent = text;
+    _lastTokenUsageText = text;
+  }
+
+  if (progressBubbleEl?.parentNode === history) {
+    if (tokenUsageBubbleEl.nextSibling !== progressBubbleEl) {
+      history.insertBefore(tokenUsageBubbleEl, progressBubbleEl);
+    }
+  } else if (tokenUsageBubbleEl.parentNode !== history) {
+    history.appendChild(tokenUsageBubbleEl);
+  }
+}
+
+function hideTokenUsage() {
+  tokenUsageBubbleEl?.remove();
+  tokenUsageBubbleEl = null;
+  _lastTokenUsageText = null;
+}
+
+function formatClaudeElapsedClock(ms) {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  const mm = String(mins).padStart(2, '0');
+  const ss = String(secs).padStart(2, '0');
+  return hrs > 0 ? `${hrs}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+function formatClaudeDuration(ms) {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return null;
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const totalSec = ms / 1000;
+  if (totalSec < 60) return `${totalSec.toFixed(1)}s`;
+  const mins = Math.floor(totalSec / 60);
+  const remSec = Math.round(totalSec % 60);
+  if (mins < 60) return `${mins}m ${remSec}s`;
+  const hrs = Math.floor(mins / 60);
+  const remMin = mins % 60;
+  return `${hrs}h ${remMin}m ${remSec}s`;
+}
+
+function formatClaudeUsageSummary(usage, durationMs) {
+  const parts = [];
+  const dur = formatClaudeDuration(durationMs);
+  if (dur) parts.push(`${dur}`);
+
+  if (usage && typeof usage === 'object' && usage.totalTokens > 0) {
+    const inTok = Number(usage.inputTokens) || 0;
+    const outTok = Number(usage.outputTokens) || 0;
+    const cacheTok = (Number(usage.cacheReadInputTokens) || 0) + (Number(usage.cacheCreationInputTokens) || 0);
+    const detail = [`in: ${inTok.toLocaleString('id-ID')}`, `out: ${outTok.toLocaleString('id-ID')}`];
+    if (cacheTok > 0) detail.push(`cache: ${cacheTok.toLocaleString('id-ID')}`);
+    parts.push(`${usage.totalTokens.toLocaleString('id-ID')} token (${detail.join(', ')})`);
+  }
+
+  return parts.join(' · ');
+}
+
+function buildProgressDisplayLabel(baseLabel) {
+  if (!claudeRunStartedAt) return baseLabel;
+  const clockText = formatClaudeElapsedClock(Date.now() - claudeRunStartedAt);
+  return baseLabel ? `${baseLabel} · ${clockText}` : clockText;
+}
+
+function startClaudeRunTimer(reset = false) {
+  if (reset || !claudeRunStartedAt) {
+    claudeRunStartedAt = Date.now();
+    claudeLatestUsage = null;
+    showTokenUsage(null);
+  } else if (!tokenUsageBubbleEl) {
+    showTokenUsage(claudeLatestUsage);
+  }
+  if (!claudeRunTimer) {
+    claudeRunTimer = setInterval(() => {
+      if (!claudeRunStartedAt) return;
+      if (progressBubbleEl && progressBubbleEl.parentNode === dom.chatHistory) {
+        const displayLabel = buildProgressDisplayLabel(_baseProgressLabel);
+        if (displayLabel !== _lastProgressLabel) {
+          progressBubbleEl.textContent = displayLabel;
+          _lastProgressLabel = displayLabel;
+        }
+      }
+    }, 1000);
+  }
+}
+
+function stopClaudeRunTimer() {
+  if (claudeRunTimer) {
+    clearInterval(claudeRunTimer);
+    claudeRunTimer = null;
+  }
+  const elapsedMs = claudeRunStartedAt ? Date.now() - claudeRunStartedAt : null;
+  claudeRunStartedAt = null;
+  _baseProgressLabel = '';
+  return elapsedMs;
+}
 
 function showProgress(label) {
-  const history = document.getElementById('chat-history');
+  const history = dom.chatHistory;
+  _baseProgressLabel = label || '';
+  const displayLabel = buildProgressDisplayLabel(_baseProgressLabel);
 
   if (!progressBubbleEl) {
     progressBubbleEl = document.createElement('div');
     progressBubbleEl.className = 'msg progress';
+    _lastProgressLabel = null;
   }
 
-  progressBubbleEl.textContent = label;
+  // Thinking/tool events stream in rapidly; skip redundant DOM writes and
+  // forced scrolls when the label hasn't actually changed.
+  if (displayLabel !== _lastProgressLabel) {
+    progressBubbleEl.textContent = displayLabel;
+    _lastProgressLabel = displayLabel;
+    history.scrollTop = history.scrollHeight;
+  }
 
   // Always keep the live thinking status as the final item. Messages inserted
   // while Claude is working go above it instead of pushing it up/down.
   if (progressBubbleEl.parentNode !== history) {
     history.appendChild(progressBubbleEl);
-  } else {
-    history.appendChild(progressBubbleEl);
   }
-  history.scrollTop = history.scrollHeight;
 }
 
 function hideProgress() {
   progressBubbleEl?.remove();
   progressBubbleEl = null;
-  const history = document.getElementById('chat-history');
+  _lastProgressLabel = null;
+  const history = dom.chatHistory;
   history.scrollTop = history.scrollHeight;
 }
 
@@ -832,7 +1040,7 @@ function hideInlineApproval() {
 }
 function showInlineApproval(data) {
   hideInlineApproval();
-  const history = document.getElementById('chat-history');
+  const history = dom.chatHistory;
   const bubble = document.createElement('div');
   bubble.className = 'msg approval-request';
   const title = document.createElement('div');
@@ -862,8 +1070,9 @@ function showInlineApproval(data) {
   cancel.onclick = () => resolveClaudePermission('CANCEL');
   actions.append(approve, decline, cancel);
   bubble.append(title, tool, operation, risk, actions);
-  if (progressBubbleEl?.parentNode) {
-    history.insertBefore(bubble, progressBubbleEl);
+  const anchor = getProgressAnchorEl(history);
+  if (anchor) {
+    history.insertBefore(bubble, anchor);
   } else {
     history.appendChild(bubble);
   }
@@ -879,6 +1088,15 @@ const SCREEN_WORDS =
 const VISION_VERBS =
   /(lihat|liat|lihatin|baca|bacain|cek|cekin|periksa|analisa|analisis|analisasikan|tengok|tinjau|scan|identifikasi|jelaskan|jelasin|kenapa|kok|gimana|bagaimana|error|salah|masalah|bantu|tolong|apa\s+(?:itu|ini)|itu\s+apa|ini\s+apa)/i;
 
+const VISION_ANALYZE_THIS =
+  /(analisa|analisis|periksa|cek|lihat|liat|baca|jelaskan|jelasin|bantu)\s+(?:isi\s+|soal\s+|tentang\s+)?(?:ini|yang\s+ini|itu)/i;
+const VISION_ANALYZE_THING =
+  /(analisa|analisis|periksa|cek|lihat|liat|baca|jelaskan|jelasin)\s+(?:isi\s+)?(?:tampilan|aplikasi|app|game|web(?:ite)?|halaman|dokumen|kode|code)/i;
+const VISION_SCREEN_ERROR =
+  /(layar|screen)\s+(?:aku|saya|ku|ini)\s+(?:error|salah|kenapa|kok)/i;
+const VISION_WHAT_IS_THIS = /(apa\s+itu|itu\s+apa|ini\s+apa)/i;
+const VISION_SCREENSHOT = /screenshot|tangkapan\s+layar/i;
+
 function getVisionCommand(text) {
   const t = text.trim();
 
@@ -888,29 +1106,23 @@ function getVisionCommand(text) {
     return t;
   }
 
-  if (
-    /(analisa|analisis|periksa|cek|lihat|liat|baca|jelaskan|jelasin|bantu)\s+(?:isi\s+|soal\s+|tentang\s+)?(?:ini|yang\s+ini|itu)/i.test(t)
-  ) {
+  if (VISION_ANALYZE_THIS.test(t)) {
     return t;
   }
 
-  if (
-    /(analisa|analisis|periksa|cek|lihat|liat|baca|jelaskan|jelasin)\s+(?:isi\s+)?(?:tampilan|aplikasi|app|game|web(?:ite)?|halaman|dokumen|kode|code)/i.test(t)
-  ) {
+  if (VISION_ANALYZE_THING.test(t)) {
     return t;
   }
 
-  if (
-    /(layar|screen)\s+(?:aku|saya|ku|ini)\s+(?:error|salah|kenapa|kok)/i.test(t)
-  ) {
+  if (VISION_SCREEN_ERROR.test(t)) {
     return t;
   }
 
-  if (/(apa\s+itu|itu\s+apa|ini\s+apa)/i.test(t) && SCREEN_WORDS.test(t)) {
+  if (VISION_WHAT_IS_THIS.test(t) && SCREEN_WORDS.test(t)) {
     return t;
   }
 
-  if (/screenshot|tangkapan\s+layar/i.test(t)) {
+  if (VISION_SCREENSHOT.test(t)) {
     return t;
   }
 
@@ -1165,7 +1377,11 @@ let audioCtx = null;
 
 function getAudioContext() {
   if (!audioCtx || audioCtx.state === 'closed') {
-    audioCtx = new AudioContext();
+    // 'interactive' keeps the audio buffer small (lower latency + less RAM)
+    // which is all we need for VAD and short TTS clips.
+    audioCtx = new AudioContext({ latencyHint: 'interactive' });
+    lipsyncAnalyser = null;
+    lipsyncData = null;
   }
 
   return audioCtx;
@@ -1191,8 +1407,16 @@ const emotionBlendMap = {
 };
 
 let activeEmotion = 'neutral';
+let activeEmotionWeights = { neutral: 1.0 };
 
 const EMOTION_FADE_SPEED = 3.0;
+
+// Resolve the weight map only when the emotion changes — this used to build a
+// fresh object (and a spread copy) on every animation frame.
+function setActiveEmotion(emotion) {
+  activeEmotion = emotion || 'neutral';
+  activeEmotionWeights = getEmotionWeights(activeEmotion);
+}
 
 function getEmotionWeights(emotion) {
   if (supportedEmotions.has(emotion)) {
@@ -1202,7 +1426,7 @@ function getEmotionWeights(emotion) {
   const blend = emotionBlendMap[emotion];
 
   if (blend) {
-    return { ...blend };
+    return blend;
   }
 
   return { neutral: 1.0 };
@@ -1212,7 +1436,7 @@ function updateEmotions(delta) {
   if (!vrm?.expressionManager) return;
 
   const exp = vrm.expressionManager;
-  const targets = getEmotionWeights(activeEmotion);
+  const targets = activeEmotionWeights;
   const factor = Math.min(1, EMOTION_FADE_SPEED * delta);
 
   for (const base of supportedEmotions) {
@@ -1262,32 +1486,18 @@ async function playTTSAndLipsync(
   }
 
   const source = ctx.createBufferSource();
-  const analyser = ctx.createAnalyser();
+  // Reuse a single analyser + data buffer for every utterance instead of
+  // allocating a new node graph and Uint8Array each time Nyra speaks.
+  const analyser = getLipsyncAnalyser(ctx);
 
-  analyser.fftSize = 256;
   source.buffer = audioBuf;
   source.connect(analyser);
-  analyser.connect(ctx.destination);
 
-  const dataArray = new Uint8Array(analyser.frequencyBinCount);
-
+  const dataArray = lipsyncData;
   lipsyncActive = true;
 
-  function updateLipsync() {
-    if (!lipsyncActive) return;
-
-    analyser.getByteFrequencyData(dataArray);
-
-    const avg =
-      dataArray.reduce((sum, value) => sum + value, 0) /
-      dataArray.length;
-
-    lipsyncVolume = Math.min(avg / 128, 1);
-
-    requestAnimationFrame(updateLipsync);
-  }
-
-  updateLipsync();
+  // Drive lipsync from the shared animation loop (no separate rAF chain).
+  updateLipsyncSample(analyser, dataArray);
 
   applySpeechExpression(text, emotion);
   onSpeechStart?.();
@@ -1297,14 +1507,40 @@ async function playTTSAndLipsync(
     source.onended = () => {
       lipsyncActive = false;
       lipsyncVolume = 0;
-      activeEmotion = 'neutral';
+      setActiveEmotion('neutral');
+      // Drop the decoded PCM immediately so the buffer can be garbage-collected
+      // instead of lingering until the next utterance.
+      source.disconnect();
+      source.buffer = null;
       resolve();
     };
   });
 }
 
+let lipsyncAnalyser = null;
+let lipsyncData = null;
+
+function getLipsyncAnalyser(ctx) {
+  if (!lipsyncAnalyser || lipsyncAnalyser.context !== ctx) {
+    lipsyncAnalyser = ctx.createAnalyser();
+    lipsyncAnalyser.fftSize = 256;
+    lipsyncAnalyser.connect(ctx.destination);
+    lipsyncData = new Uint8Array(lipsyncAnalyser.frequencyBinCount);
+  }
+  return lipsyncAnalyser;
+}
+
+function updateLipsyncSample(analyser, dataArray) {
+  analyser.getByteFrequencyData(dataArray);
+
+  let sum = 0;
+  for (let i = 0; i < dataArray.length; i++) sum += dataArray[i];
+
+  lipsyncVolume = Math.min(sum / dataArray.length / 128, 1);
+}
+
 function applySpeechExpression(text, emotion) {
-  activeEmotion = emotion || 'neutral';
+  setActiveEmotion(emotion);
 
   const headActionType = detectHeadAction(text);
 
@@ -1339,21 +1575,29 @@ const VAD_THRESHOLD = 0.065;
 const SILENCE_DURATION_MS = 1800;
 const MIN_SPEECH_DURATION_MS = 600;
 const APPROVAL_PROMPT_COOLDOWN_MS = 4000;
+const VAD_INTERVAL_MS = 50; // ~20 Hz speech detection
+let lastVadAt = 0;
 
 let speechStartTime = 0;
 
-const btnMic = document.getElementById('btn-mic');
+const btnMic = dom.btnMic;
+
+let cachedMimeType = null;
 
 function getSupportedMimeType() {
+  if (cachedMimeType !== null) return cachedMimeType;
+
   const candidates = [
     'audio/webm;codecs=opus',
     'audio/webm',
     'audio/ogg;codecs=opus',
   ];
 
-  return candidates.find(
+  cachedMimeType = candidates.find(
     (type) => MediaRecorder.isTypeSupported(type),
   ) || '';
+
+  return cachedMimeType;
 }
 
 function getMicVolume() {
@@ -1361,8 +1605,8 @@ function getMicVolume() {
 
   let sum = 0;
 
-  for (const value of micData) {
-    const normalized = (value - 128) / 128;
+  for (let i = 0; i < micData.length; i++) {
+    const normalized = (micData[i] - 128) / 128;
     sum += normalized * normalized;
   }
 
@@ -1499,6 +1743,23 @@ async function finishSpeechCapture() {
 function monitorVoiceActivity() {
   if (!autoListeningEnabled || !micAnalyser) return;
 
+  // Pause VAD while the window is hidden — nothing to transcribe, and this
+  // avoids waking the CPU 60x/second in the background.
+  if (document.hidden) {
+    vadFrame = requestAnimationFrame(monitorVoiceActivity);
+    return;
+  }
+
+  const now = performance.now();
+
+  // Speech detection at 60 Hz is wasteful; ~20 Hz is plenty and cuts the
+  // analyser + loop cost by ~3x.
+  if (now - lastVadAt < VAD_INTERVAL_MS) {
+    vadFrame = requestAnimationFrame(monitorVoiceActivity);
+    return;
+  }
+  lastVadAt = now;
+
   const volume = getMicVolume();
   const canListen = approvalVoiceMode || appState === 'listening';
 
@@ -1510,11 +1771,11 @@ function monitorVoiceActivity() {
     silenceStartedAt = 0;
   } else if (speechStarted && volume < VAD_THRESHOLD) {
     if (!silenceStartedAt) {
-      silenceStartedAt = performance.now();
+      silenceStartedAt = now;
     }
 
     if (
-      performance.now() - silenceStartedAt >= SILENCE_DURATION_MS &&
+      now - silenceStartedAt >= SILENCE_DURATION_MS &&
       mediaRecorder?.state === 'recording'
     ) {
       mediaRecorder.stop();
@@ -1553,6 +1814,7 @@ function stopAlwaysListening() {
 
   micSource?.disconnect();
   micSource = null;
+  micAnalyser?.disconnect();
   micAnalyser = null;
   micData = null;
 
@@ -1562,6 +1824,15 @@ function stopAlwaysListening() {
   btnMic.classList.remove('recording');
   btnMic.title = 'Aktifkan mendengar otomatis';
 
+  // Release the audio context once the mic is off so the audio thread and its
+  // buffers are freed instead of idling for the whole app lifetime.
+  if (audioCtx && audioCtx.state !== 'closed') {
+    audioCtx.close().catch(() => {});
+    audioCtx = null;
+    lipsyncAnalyser = null;
+    lipsyncData = null;
+  }
+
   if (appState === 'listening') {
     setState('idle');
   }
@@ -1570,6 +1841,13 @@ function stopAlwaysListening() {
 }
 
 async function startAlwaysListening() {
+  // Guard against double-start (initial call + preload message + approval
+  // voice mode) which would otherwise open a second mic stream and leak it.
+  if (micStream) {
+    setState('listening');
+    return;
+  }
+
   try {
     micStream = await navigator.mediaDevices.getUserMedia({
       audio: true,
@@ -1580,7 +1858,9 @@ async function startAlwaysListening() {
 
     micSource = ctx.createMediaStreamSource(micStream);
     micAnalyser = ctx.createAnalyser();
-    micAnalyser.fftSize = 512;
+    // Only time-domain data is read for VAD; 256 samples is enough and halves
+    // the per-frame analysis buffer vs. 512.
+    micAnalyser.fftSize = 256;
     micData = new Uint8Array(micAnalyser.fftSize);
 
     micSource.connect(micAnalyser);
@@ -1616,8 +1896,8 @@ startAlwaysListening();
 
 // ─── Text input ───────────────────────────────────────────────────────────────
 
-const textInput = document.getElementById('text-input');
-const btnSend = document.getElementById('btn-send');
+const textInput = dom.textInput;
+const btnSend = dom.btnSend;
 
 async function submitText() {
   const text = textInput.value.trim();
@@ -1639,9 +1919,9 @@ textInput.addEventListener('keydown', (e) => {
 
 // ─── Thinking-effort picker ──────────────────────────────────────────────────
 
-const btnThinking = document.getElementById('btn-thinking');
-const thinkingLabel = document.getElementById('thinking-label');
-const thinkingMenu = document.getElementById('thinking-menu');
+const btnThinking = dom.btnThinking;
+const thinkingLabel = dom.thinkingLabel;
+const thinkingMenu = dom.thinkingMenu;
 
 const THINKING_EFFORTS = ['low', 'medium', 'high'];
 
@@ -1720,13 +2000,8 @@ applyThinkingEffortUI();
 
 // ─── Window controls ──────────────────────────────────────────────────────────
 
-document
-  .getElementById('btn-close')
-  .addEventListener('click', () => window.nyra.closeWindow());
-
-document
-  .getElementById('btn-minimize')
-  .addEventListener('click', () => window.nyra.minimizeWindow());
+dom.btnClose.addEventListener('click', () => window.nyra.closeWindow());
+dom.btnMinimize.addEventListener('click', () => window.nyra.minimizeWindow());
 
 // ─── Right-click hold drag ───────────────────────────────────────────────────
 
@@ -1874,6 +2149,7 @@ async function chooseClaudeWorkspace() {
 async function runClaudeFromChat(prompt = '') {
   try {
     await ensureClaudeChatSession();
+    startClaudeRunTimer(true);
     addMessage('assistant', 'これから作業を始めるね。', 'Saya akan mulai mengerjakannya.');
     setThinkingStep('❋ Working Coginit');
     setState('❋ Thinking Claude Code');
@@ -1884,7 +2160,9 @@ async function runClaudeFromChat(prompt = '') {
       prompt,
     });
     if (!result.ok) {
+      stopClaudeRunTimer();
       hideProgress();
+      hideTokenUsage();
       setThinkingStep(null);
       setState('listening');
       addMessage('assistant', `Claude gagal dimulai: ${result.error}`);
@@ -1892,7 +2170,9 @@ async function runClaudeFromChat(prompt = '') {
     }
     claudeCurrentTaskId = result.task.id;
   } catch (err) {
+    stopClaudeRunTimer();
     hideProgress();
+    hideTokenUsage();
     setThinkingStep(null);
     setState('listening');
     addMessage('assistant', 'エラーが発生したよ。', err.message);
@@ -2007,12 +2287,14 @@ window.nyra.onAgentEvent((event) => {
       }
       break;
     case 'claude_external:started':
+      startClaudeRunTimer(true);
       addMessage('assistant', 'これから作業を始めるね。', 'Saya akan mulai mengerjakannya.');
       setThinkingStep('❋ Claude Code still Work');
       setState('thinking');
       showProgress('❋ Thinking Claude Code');
       break;
     case 'claude_external:thinking':
+      startClaudeRunTimer(false);
       showProgress(`❋ Thinking: ${(event.data.thinking || '').replace(/\s+/g, ' ').slice(0, 180)}`);
       break;
     case 'claude_external:user':
@@ -2023,6 +2305,7 @@ window.nyra.onAgentEvent((event) => {
       if (event.data.text) addMessage('assistant', event.data.text);
       break;
     case 'claude_external:tool_start': {
+      startClaudeRunTimer(false);
       const input = event.data.input || {};
       const operation = input.command || input.file_path || input.path || input.query || input.pattern || event.data.toolName;
       showProgress(`Tool ${event.data.toolName}: ${String(operation).slice(0, 180)}`);
@@ -2031,23 +2314,51 @@ window.nyra.onAgentEvent((event) => {
     case 'claude_external:tool_result':
       showProgress(event.data.isError ? 'Tool Claude CLI gagal…' : 'Tool Claude CLI selesai…');
       break;
-    case 'claude_external:completed':
+    case 'claude_external:progress':
+      if (event.data?.usage) {
+        claudeLatestUsage = event.data.usage;
+        showTokenUsage(claudeLatestUsage);
+      }
+      break;
+    case 'claude_external:completed': {
       if (event.data.projectId === claudeExternalProjectId) {
         claudeExternalActive = false;
         claudeExternalSessionId = null;
         claudeExternalProjectId = null;
         claudeExternalBoundSessionId = null;
       }
+      const fallbackMs = stopClaudeRunTimer();
+      const durationMs = typeof event.data?.durationMs === 'number' ? event.data.durationMs : fallbackMs;
+      const summary = formatClaudeUsageSummary(event.data?.usage || claudeLatestUsage, durationMs);
+      claudeLatestUsage = null;
       hideProgress();
+      hideTokenUsage();
       setThinkingStep(null);
       setState('listening');
-      addMessage('assistant', 'このセッションのClaude CLIは終了したよ。', 'Claude CLI sudah selesai untuk session ini');
+      addMessage(
+        'assistant',
+        'このセッションのClaude CLIは終了したよ。',
+        summary
+          ? `Claude CLI sudah selesai (${summary})`
+          : 'Claude CLI sudah selesai untuk session ini',
+      );
+      break;
+    }
+    case 'agent:started':
+      startClaudeRunTimer(false);
+      break;
+    case 'agent:progress':
+      if (event.data?.usage) {
+        claudeLatestUsage = event.data.usage;
+        showTokenUsage(claudeLatestUsage);
+      }
       break;
     case 'agent:message':
       hideProgress();
       if (event.data.text) addMessage('assistant', event.data.text);
       break;
     case 'agent:tool_start':
+      startClaudeRunTimer(false);
       showProgress(`Claude memakai tool: ${event.data.toolName}`);
       break;
     case 'agent:permission_request':
@@ -2067,29 +2378,50 @@ window.nyra.onAgentEvent((event) => {
       hideInlineApproval();
       claudePermissionRequestId = null;
       break;
-    case 'agent:completed':
+    case 'agent:completed': {
+      const fallbackMs = stopClaudeRunTimer();
+      const durationMs = typeof event.data?.durationMs === 'number' ? event.data.durationMs : fallbackMs;
+      const summary = formatClaudeUsageSummary(event.data?.usage || claudeLatestUsage, durationMs);
+      claudeLatestUsage = null;
       hideProgress();
+      hideTokenUsage();
       setThinkingStep(null);
       setState('listening');
       claudeCurrentTaskId = null;
-      addMessage('assistant', '完了したよ。', 'DONE');
+      addMessage('assistant', '完了したよ。', summary ? `DONE (${summary})` : 'DONE');
       speakAgentNotice('作業が終わったよ');
       break;
-    case 'agent:failed':
+    }
+    case 'agent:failed': {
+      const fallbackMs = stopClaudeRunTimer();
+      const durationMs = typeof event.data?.durationMs === 'number' ? event.data.durationMs : fallbackMs;
+      const summary = formatClaudeUsageSummary(event.data?.usage || claudeLatestUsage, durationMs);
+      claudeLatestUsage = null;
       hideProgress();
+      hideTokenUsage();
       setThinkingStep(null);
       setState('listening');
       claudeCurrentTaskId = null;
-      addMessage('assistant', '失敗したよ。', 'FAILED');
+      addMessage('assistant', '失敗したよ。', summary ? `FAILED (${summary})` : 'FAILED');
       break;
-    case 'agent:cancelled':
+    }
+    case 'agent:cancelled': {
+      const fallbackMs = stopClaudeRunTimer();
+      const durationMs = typeof event.data?.durationMs === 'number' ? event.data.durationMs : fallbackMs;
+      const summary = formatClaudeUsageSummary(event.data?.usage || claudeLatestUsage, durationMs);
+      claudeLatestUsage = null;
       deactivateClaudeApprovalVoice();
       hideInlineApproval();
       hideProgress();
+      hideTokenUsage();
       setThinkingStep(null);
       setState('listening');
       claudeCurrentTaskId = null;
+      if (summary) {
+        addMessage('assistant', 'キャンセルしたよ。', `Dibatalkan (${summary})`);
+      }
       break;
+    }
   }
 });
 
@@ -2101,10 +2433,29 @@ ensureClaudeChatSession().catch((err) => console.warn('[Claude workspace]', err.
 const clock = new THREE.Clock();
 let restPoseApplied = false;
 
+// Idle poses only need ~30 fps — running the full 3D scene at 60 fps forever
+// is the main continuous GPU/CPU drain. Speaking/lipsync still renders at the
+// display rate. When the window is hidden, the loop fully parks itself.
+const IDLE_FRAME_INTERVAL = 1 / 30;
+let renderAccumulator = 0;
+let animationPaused = false;
+
 function animate() {
+  if (animationPaused) return;
+
   requestAnimationFrame(animate);
 
-  const delta = clock.getDelta();
+  // Accumulate real elapsed time across skipped frames so animations still run
+  // at the correct speed (previously skipped deltas were dropped, halving the
+  // animation speed while idle).
+  const rawDelta = clock.getDelta();
+  renderAccumulator += rawDelta;
+
+  // Skip frames while idle to halve the render cost.
+  if (appState !== 'speaking' && renderAccumulator < IDLE_FRAME_INTERVAL) return;
+
+  const delta = Math.min(renderAccumulator, 0.1);
+  renderAccumulator = 0;
   const elapsed = clock.elapsedTime;
 
   if (vrm) {
@@ -2114,6 +2465,7 @@ function animate() {
       restPoseApplied = true;
     }
 
+    updateBlink(elapsed, delta);
     updateEarTwitch(elapsed);
 
     const breathe = Math.sin(elapsed * 1.6) * 0.012;
@@ -2179,7 +2531,8 @@ function animate() {
     updateEmotions(delta);
 
     if (vrm.expressionManager) {
-      if (lipsyncActive) {
+      if (lipsyncActive && lipsyncAnalyser) {
+        updateLipsyncSample(lipsyncAnalyser, lipsyncData);
         const mouthCycle = Math.sin(elapsed * 12) * 0.15 + 0.85;
         vrm.expressionManager.setValue('aa', lipsyncVolume * 0.9 * mouthCycle);
       } else {
@@ -2195,3 +2548,17 @@ function animate() {
 }
 
 animate();
+
+// Park the render loop entirely while the window is hidden/minimized so the
+// GPU and CPU go idle; resume cleanly on return (reset the clock so the pose
+// doesn't jump by the time spent hidden).
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    animationPaused = true;
+  } else if (animationPaused) {
+    animationPaused = false;
+    clock.getDelta(); // discard the elapsed hidden time
+    renderAccumulator = 0;
+    animate();
+  }
+});

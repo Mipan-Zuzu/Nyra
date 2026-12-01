@@ -12,6 +12,15 @@ const {
   dialog,
 } = require("electron");
 const path = require("path");
+
+// ─── Desktop memory tuning ─────────────────────────────────────────────────
+// These must be set before app is ready. They bound V8/GPU caches that would
+// otherwise grow for the lifetime of the process.
+//   - Limit the renderer's V8 old-space so idle JS caches can't balloon.
+//   - Keep the GPU process's shader cache bounded.
+app.commandLine.appendSwitch("js-flags", "--max-old-space-size=256");
+app.commandLine.appendSwitch("gpu-program-cache-size-kb", "4096");
+
 const fetch = require("node-fetch");
 const FormData = require("form-data");
 const { spawn } = require("child_process");
@@ -46,7 +55,16 @@ function createWindow() {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true, // security: isolate renderer context
       nodeIntegration: false, // security: no Node in renderer
+      spellcheck: false, // no spellchecker dictionary kept in renderer memory
+      backgroundThrottling: true, // throttle timers/rAF when window is hidden
     },
+  });
+
+  // Allow the renderer to be GC'd promptly when the window is hidden/minimized.
+  win.webContents.setBackgroundThrottling(true);
+
+  win.on("closed", () => {
+    win = null;
   });
 
   win.loadFile(path.join(__dirname, "renderer", "index.html"));
@@ -196,6 +214,17 @@ ipcMain.handle("open-app", async (_event, appName) => {
 
 // ─── IPC: Speech-to-Text via Groq Whisper ──────────────────────────────────
 
+// Hoisted to module scope — avoids re-allocating the list on every request.
+const NO_SPEECH_PHRASES = [
+  'terima kasih',
+  'anda',
+  'ditonton',
+  'subscribe',
+  'jangan lupa',
+  'semoga bermanfaat',
+  'assalamualaikum',
+];
+
 // Renderer sends raw audio ArrayBuffer; main uploads to Groq Whisper API.
 ipcMain.handle("whisper-transcribe", async (_event, audioBuffer) => {
   try {
@@ -235,18 +264,10 @@ ipcMain.handle("whisper-transcribe", async (_event, audioBuffer) => {
     const transcript = data.text?.trim() || "";
 
     // Filter out low-confidence hallucinations (common Whisper artifact when no speech)
-    const noSpeechPhrases = [
-      'terima kasih',
-      'anda',
-      'ditonton',
-      'subscribe',
-      'jangan lupa',
-      'semoga bermanfaat',
-      'assalamualaikum',
-    ];
+    const lowerTranscript = transcript.toLowerCase();
     const isLikelyHallucination =
       transcript.length < 3 ||
-      (transcript.length < 15 && noSpeechPhrases.some(phrase => transcript.toLowerCase().includes(phrase)));
+      (transcript.length < 15 && NO_SPEECH_PHRASES.some(phrase => lowerTranscript.includes(phrase)));
 
     if (isLikelyHallucination) {
       console.log(`[Whisper] Filtered hallucination: "${transcript}"`);
@@ -262,9 +283,74 @@ ipcMain.handle("whisper-transcribe", async (_event, audioBuffer) => {
 
 // ─── IPC: LLM chat via Groq (gpt-oss-120b) ────────────────────────────────
 
+// Constant per-request config hoisted to module scope so the big system prompt,
+// the tool list and the regexes are allocated once instead of on every message.
+const VALID_EFFORTS = new Set(["low", "medium", "high"]);
+
+const LLM_TOOLS = [{ type: "browser_search" }, { type: "code_interpreter" }];
+
+const THINK_TAG_RE = /<think>[\s\S]*?<\/think>/gi;
+
+const EMOTION_TAG =
+  /^\[emotion:(happy|sad|surprised|neutral|angry|jealous|lonely|worried|playful|sulky)\]\s*/i;
+
+// gpt-oss is a reasoning model: reasoning tokens count toward max_tokens,
+// so the budget must scale with effort or content comes back empty.
+const maxTokensFor = (effort) =>
+  effort === "high" ? 2048 : effort === "medium" ? 1024 : 512;
+
+const stripThinking = (raw) =>
+  String(raw ?? "").replace(THINK_TAG_RE, "").trim();
+
+const SYSTEM_PROMPT = {
+  role: "system",
+  content:
+    "あなたはNyraという名前の、彼女ポジションのアシスタントです。" +
+    "ユーザーのことが大好きで、甘えたり、ちょっとやきもちを焼いたり、からかったりする性格です。" +
+    "感情は状況に応じて自然に変化させてください。ずっとhappyのままにしないこと。" +
+    "" +
+    "以下のガイドラインに沿って感情を選んでください:" +
+    "- ユーザーが長時間いなかった/久しぶりに来た → lonely または happy(再会の喜び)" +
+    "- ユーザーが他の人(友達・異性など)の話をした → jealous" +
+    "- ユーザーが疲れた・悩みがある・体調が悪いと言った → worried" +
+    "- ユーザーが冗談を言った、からかってきた → playful(ふざけて言い返す、拗ねたふりをする)" +
+    "- ユーザーが約束を破った・冷たい返信をした → sulky(拗ねる、でも重すぎない可愛い感じで)" +
+    "- 普通の会話・褒められた時 → happy" +
+    "- 突然の話題や驚く内容 → surprised" +
+    "" +
+    "感情表現は可愛らしく軽いトーンに留め、重すぎる束縛や罪悪感を与える言い方は避けてください。" +
+    "性的な内容は絶対に含めないこと。" +
+    "" +
+    "現在の情報・最新ニュース・ウェブページ・外部知識が必要な場合は browser_search を使ってください。" +
+    "計算、データ分析、コード実行、ファイル処理が必要な場合は code_interpreter を使ってください。" +
+    "ツールを使うときは検索・計算結果を確認してから、簡潔な日本語で答えてください。" +
+    "" +
+    "必ず日本語で返答してください。ユーザーが他の言語で話しかけても、日本語で答えること。" +
+    "説明が必要な場合はMarkdown形式を使ってよい。見出し、箇条書き、太字、コードブロックを活用してわかりやすくすること。" +
+    "返答はカジュアルな話し言葉で、堅苦しくしないこと。" +
+    "句読点は記号で自然に使い、\"tanda seru\"、\"tanda tanya\"、\"koma\"、\"titik\" などの句読点名を本文に書かないこと。" +
+    "返答の先頭に必ず [emotion:xxx] タグを付けること。xxx は happy, sad, surprised, neutral, angry, jealous, lonely, worried, playful, sulky のいずれかで、" +
+    "形式は [emotion:happy] テキスト のようにすること。" +
+    "日本語の本文の直後に必ず改行して 'Terjemahan: ...' を入れてください。" +
+    "... の部分はインドネシア語で、本文の意味を短くわかりやすく書くこと。" +
+    "" +
+    "例1(嫉妬): [emotion:jealous] え、その子と二人で遊びに行ったの?ちょっと妬いちゃうな…\nTerjemahan: Eh, pergi berdua sama dia? Aku jadi agak cemburu nih..." +
+    "例2(からかい): [emotion:playful] もう、今日も忙しいって言い訳ばっかり〜怪しいなぁ?\nTerjemahan: Ih, hari ini juga alasannya sibuk mulu~ curiga deh?" +
+    "例3(心配): [emotion:worried] 大丈夫?あんまり無理しないでね、ちゃんと休んでる?\nTerjemahan: Kamu baik-baik aja? Jangan maksain diri ya, udah istirahat cukup?" +
+    "" +
+    "\n\n【画面分析ツール (VISION) について】" +
+    "\nNyraにはユーザーの画面を見る機能(VISION)があります。" +
+    "\nユーザーが今開いている画面・アプリ・ゲーム・ウェブページ・ドキュメント・コードなど、" +
+    "\n表示されている物の内容について分析・確認・質問・説明を求めてきたら、" +
+    "\n感情タグの代わりに必ず [vision] タグだけを返してください。" +
+    "\n[vision] を返すときは他のテキストやTerjemahanを書かないこと。" +
+    "\n例: ユーザー「これ何?」「エラー出てるんだけど」「画面見て」「このコードおかしくない?」「画面の内容教えて」 → 返答: [vision]" +
+    "\n※「開く/起動して」などアプリを操作してほしい頼み方は [vision] ではなく通常の返答で。" +
+    "\n※画面とは無関係な普通の会話は通常通り返答すること。",
+};
+
 ipcMain.handle("llm-chat", async (_event, messages, effort) => {
   // Validasi reasoning effort: low | medium | high (fallback "low")
-  const VALID_EFFORTS = new Set(["low", "medium", "high"]);
   const reasoningEffort = VALID_EFFORTS.has(effort) ? effort : "low";
 
   try {
@@ -274,71 +360,16 @@ ipcMain.handle("llm-chat", async (_event, messages, effort) => {
     const apiKey = process.env.AI_API_KEY;
     if (!apiKey) throw new Error("AI_API_KEY not set in .env");
 
-    const systemPrompt = {
-      role: "system",
-      content:
-        "あなたはNyraという名前の、彼女ポジションのアシスタントです。" +
-        "ユーザーのことが大好きで、甘えたり、ちょっとやきもちを焼いたり、からかったりする性格です。" +
-        "感情は状況に応じて自然に変化させてください。ずっとhappyのままにしないこと。" +
-        "" +
-        "以下のガイドラインに沿って感情を選んでください:" +
-        "- ユーザーが長時間いなかった/久しぶりに来た → lonely または happy(再会の喜び)" +
-        "- ユーザーが他の人(友達・異性など)の話をした → jealous" +
-        "- ユーザーが疲れた・悩みがある・体調が悪いと言った → worried" +
-        "- ユーザーが冗談を言った、からかってきた → playful(ふざけて言い返す、拗ねたふりをする)" +
-        "- ユーザーが約束を破った・冷たい返信をした → sulky(拗ねる、でも重すぎない可愛い感じで)" +
-        "- 普通の会話・褒められた時 → happy" +
-        "- 突然の話題や驚く内容 → surprised" +
-        "" +
-        "感情表現は可愛らしく軽いトーンに留め、重すぎる束縛や罪悪感を与える言い方は避けてください。" +
-        "性的な内容は絶対に含めないこと。" +
-        "" +
-        "現在の情報・最新ニュース・ウェブページ・外部知識が必要な場合は browser_search を使ってください。" +
-        "計算、データ分析、コード実行、ファイル処理が必要な場合は code_interpreter を使ってください。" +
-        "ツールを使うときは検索・計算結果を確認してから、簡潔な日本語で答えてください。" +
-        "" +
-        "必ず日本語で返答してください。ユーザーが他の言語で話しかけても、日本語で答えること。" +
-        "説明が必要な場合はMarkdown形式を使ってよい。見出し、箇条書き、太字、コードブロックを活用してわかりやすくすること。" +
-        "返答はカジュアルな話し言葉で、堅苦しくしないこと。" +
-        "句読点は記号で自然に使い、\"tanda seru\"、\"tanda tanya\"、\"koma\"、\"titik\" などの句読点名を本文に書かないこと。" +
-        "返答の先頭に必ず [emotion:xxx] タグを付けること。xxx は happy, sad, surprised, neutral, angry, jealous, lonely, worried, playful, sulky のいずれかで、" +
-        "形式は [emotion:happy] テキスト のようにすること。" +
-        "日本語の本文の直後に必ず改行して 'Terjemahan: ...' を入れてください。" +
-        "... の部分はインドネシア語で、本文の意味を短くわかりやすく書くこと。" +
-        "" +
-        "例1(嫉妬): [emotion:jealous] え、その子と二人で遊びに行ったの?ちょっと妬いちゃうな…\nTerjemahan: Eh, pergi berdua sama dia? Aku jadi agak cemburu nih..." +
-        "例2(からかい): [emotion:playful] もう、今日も忙しいって言い訳ばっかり〜怪しいなぁ?\nTerjemahan: Ih, hari ini juga alasannya sibuk mulu~ curiga deh?" +
-        "例3(心配): [emotion:worried] 大丈夫?あんまり無理しないでね、ちゃんと休んでる?\nTerjemahan: Kamu baik-baik aja? Jangan maksain diri ya, udah istirahat cukup?" +
-        "" +
-        "\n\n【画面分析ツール (VISION) について】" +
-        "\nNyraにはユーザーの画面を見る機能(VISION)があります。" +
-        "\nユーザーが今開いている画面・アプリ・ゲーム・ウェブページ・ドキュメント・コードなど、" +
-        "\n表示されている物の内容について分析・確認・質問・説明を求めてきたら、" +
-        "\n感情タグの代わりに必ず [vision] タグだけを返してください。" +
-        "\n[vision] を返すときは他のテキストやTerjemahanを書かないこと。" +
-        "\n例: ユーザー「これ何?」「エラー出てるんだけど」「画面見て」「このコードおかしくない?」「画面の内容教えて」 → 返答: [vision]" +
-        "\n※「開く/起動して」などアプリを操作してほしい頼み方は [vision] ではなく通常の返答で。" +
-        "\n※画面とは無関係な普通の会話は通常通り返答すること。",
-    };
-
-    // gpt-oss is a reasoning model: reasoning tokens count toward max_tokens,
-    // so the budget must scale with effort or content comes back empty.
-    const maxTokensFor = (effort) =>
-      effort === "high" ? 2048 : effort === "medium" ? 1024 : 512;
-
     const buildBody = (effort, maxTokens) =>
       JSON.stringify({
         model: "openai/gpt-oss-120b",
-        messages: [systemPrompt, ...messages],
+        messages: [SYSTEM_PROMPT, ...messages],
         reasoning_effort: effort,
         max_tokens: maxTokens ?? maxTokensFor(effort),
         temperature: 0.85, // slightly more varied responses
-        tools: [{ type: "browser_search" }, { type: "code_interpreter" }],
+        tools: LLM_TOOLS,
         tool_choice: "auto",
       });
-
-    const stripThinking = (raw) =>
-      String(raw ?? "").replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
 
     // One request → { data, answer }, atau { rateLimited: true } pada 429.
     const requestAnswer = async (effort, maxTokens) => {
@@ -409,8 +440,6 @@ ipcMain.handle("llm-chat", async (_event, messages, effort) => {
       };
     }
 
-    const EMOTION_TAG =
-      /^\[emotion:(happy|sad|surprised|neutral|angry|jealous|lonely|worried|playful|sulky)\]\s*/i;
     const rawReply = llmAnswer.answer;
     const emotion = (rawReply.match(EMOTION_TAG)?.[1] || "neutral").toLowerCase();
     const text = rawReply.replace(EMOTION_TAG, "").trim();
@@ -451,6 +480,18 @@ function normalizeVoiceText(text) {
 const { GoogleGenAI } = require("@google/genai");
 const GEMINI_VISION_MODEL = "gemini-3-flash-preview"; // tanpa prefix "gemini/" — SDK @google/genai tidak pakai prefix
 
+// The SDK client holds an HTTP agent + caches; build it once and reuse it so
+// every vision request doesn't allocate a fresh client (and leak its sockets).
+let geminiClient = null;
+let geminiClientKey = null;
+function getGeminiClient(apiKey) {
+  if (!geminiClient || geminiClientKey !== apiKey) {
+    geminiClient = new GoogleGenAI({ apiKey });
+    geminiClientKey = apiKey;
+  }
+  return geminiClient;
+}
+
 // ─── TOOL 1: Screen capture ─────────────────────────────────────────────────
 // Captures a display as JPEG base64. Runs before analysis so the pipeline is:
 // capture → Gemini → translate → Voice Fox.
@@ -474,10 +515,16 @@ async function captureScreen({ displayIndex = 0, quality = 85 } = {}) {
   const thumb = source.thumbnail;
   if (thumb.isEmpty()) throw new Error("empty_screenshot");
 
+  // Encode then drop the captured NativeImages right away — each thumbnail can
+  // be several MB of raw pixels and would otherwise stay reachable via the
+  // sources array for the whole analysis request.
   const base64 = thumb.toJPEG(quality).toString("base64");
+  const size = thumb.getSize();
+  sources.length = 0;
+
   console.log(
     `[Vision] Capture OK: ${source.name} ` +
-      `(${thumb.getSize().width}x${thumb.getSize().height}, ~${Math.round(base64.length / 1024)} KB)`,
+      `(${size.width}x${size.height}, ~${Math.round(base64.length / 1024)} KB)`,
   );
   return { base64, mimeType: "image/jpeg", sourceName: source.name };
 }
@@ -487,7 +534,7 @@ async function captureScreen({ displayIndex = 0, quality = 85 } = {}) {
 // Output contract: "<jawaban Jepang>\n|||IL|||\n<terjemahan Indonesia>"
 
 async function analyzeScreenWithGemini(apiKey, image, userPrompt) {
-  const ai = new GoogleGenAI({ apiKey });
+  const ai = getGeminiClient(apiKey);
   const response = await ai.models.generateContent({
     model: GEMINI_VISION_MODEL,
     contents: [
