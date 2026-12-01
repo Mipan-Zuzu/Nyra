@@ -752,8 +752,9 @@ function setState(state) {
 
 const MAX_HISTORY = 12;
 // Cap visible chat bubbles; older ones are removed from the DOM (the capped
-// conversationHistory array already limits what is sent to the LLM).
-const MAX_CHAT_BUBBLES = 60;
+// conversationHistory array already limits what is sent to the LLM). The cap
+// is higher now because each Claude Code tool call renders a trace bubble.
+const MAX_CHAT_BUBBLES = 300;
 
 // Hoisted so markdown rendering and sanitization don't rebuild regexes/options
 // for every message.
@@ -849,20 +850,371 @@ function addMessage(role, text, translation = null) {
 
   // Trim old bubbles so the chat DOM doesn't grow without bound over a long
   // session (every node kept is retained memory + layout cost).
+  trimChatBubbles();
+
+  history.scrollTop = history.scrollHeight;
+}
+
+// Remove the oldest bubbles while preserving the live progress/usage/approval
+// anchors and any bubble currently being streamed into.
+function trimChatBubbles() {
+  const history = dom.chatHistory;
   while (history.childElementCount > MAX_CHAT_BUBBLES) {
     const first = history.firstElementChild;
     if (
       !first ||
       first === progressBubbleEl ||
       first === tokenUsageBubbleEl ||
-      first === approvalBubbleEl
+      first === approvalBubbleEl ||
+      first === liveTextEl ||
+      first === liveThinkingEl
     ) {
       break;
     }
     first.remove();
   }
+}
 
+// ─── Claude Code trace bubbles ───────────────────────────────────────────────
+// Tool calls, tool output, thinking blocks and system frames are rendered as
+// compact trace bubbles so the chat shows exactly what Claude Code is doing.
+
+const toolNameByUseId = new Map();
+const MAX_TOOL_TRACE_CHARS = 20000;
+
+// Live streaming state (declared here so trimChatBubbles, defined above, can
+// reference them without hitting the temporal dead zone during module init).
+let liveTextEl = null;
+let liveTextBuffer = '';
+let liveTextRaf = null;
+let liveThinkingEl = null;
+let liveThinkingBuffer = '';
+let liveThinkingRaf = null;
+// Text/thinking promoted from a live bubble, so the matching full-block event
+// can be recognized and skipped instead of rendering the same block twice.
+let lastStreamedText = null;
+let lastStreamedThinking = null;
+
+function truncateTrace(text, max = MAX_TOOL_TRACE_CHARS) {
+  if (typeof text !== 'string') return '';
+  if (text.length <= max) return text;
+  return `${text.slice(0, max)}\n… (${text.length - max} karakter dipotong)`;
+}
+
+function addTraceBubble(kind, title, body = '', { isError = false } = {}) {
+  const history = dom.chatHistory;
+  if (!history) return null;
+
+  // A live thinking bubble that is still open when any new trace bubble arrives
+  // is closed in place so its streamed text is kept, not lost. The live text
+  // bubble is left alone: its own full-message event finalizes it, and the
+  // stream protocol never interleaves text deltas with a tool block.
+  closeLiveThinking();
+
+  const bubble = document.createElement('div');
+  bubble.className = `msg trace trace-${kind || 'info'}${isError ? ' trace-error' : ''}`;
+
+  const header = document.createElement('div');
+  header.className = 'trace-header';
+  header.textContent = title;
+  bubble.appendChild(header);
+
+  if (body) {
+    const pre = document.createElement('pre');
+    pre.className = 'trace-body';
+    pre.textContent = truncateTrace(body);
+    bubble.appendChild(pre);
+  }
+
+  const anchor = getProgressAnchorEl(history);
+  if (anchor) history.insertBefore(bubble, anchor);
+  else history.appendChild(bubble);
+
+  trimChatBubbles();
   history.scrollTop = history.scrollHeight;
+  return bubble;
+}
+
+function formatTraceInput(input, preview) {
+  if (preview) return preview;
+  if (!input) return '';
+  try {
+    return JSON.stringify(input, null, 2);
+  } catch {
+    return String(input);
+  }
+}
+
+function formatSystemTrace(data = {}) {
+  switch (data.subtype) {
+    case 'init': {
+      const tools = Array.isArray(data.tools) && data.tools.length
+        ? `\nTools: ${data.tools.join(', ')}`
+        : '';
+      const mcp = Array.isArray(data.mcpServers) && data.mcpServers.length
+        ? `\nMCP: ${data.mcpServers.map((s) => `${s.name} (${s.status})`).join(', ')}`
+        : '';
+      return `model: ${data.model || '?'} · mode: ${data.permissionMode || '?'} · v${data.claudeCodeVersion || '?'}${tools}${mcp}`;
+    }
+    case 'status':
+      if (data.status) return `status: ${data.status}`;
+      if (data.compactResult) {
+        return `compaction ${data.compactResult}${data.compactError ? `: ${data.compactError}` : ''}`;
+      }
+      return 'status update';
+    case 'api_retry':
+      return `retry ${data.attempt ?? '?'}/${data.maxRetries ?? '?'} in ${data.retryDelayMs ?? '?'}ms` +
+        `${data.errorStatus ? ` (HTTP ${data.errorStatus})` : ''}${data.error ? ` — ${data.error}` : ''}`;
+    case 'hook_started':
+      return `${data.hookEvent || 'hook'}: ${data.hookName || ''}`;
+    case 'hook_progress':
+    case 'hook_response':
+      return [
+        `${data.hookEvent || 'hook'}: ${data.hookName || ''}${data.outcome ? ` → ${data.outcome}` : ''}`,
+        data.output || '',
+        data.stderr ? `stderr: ${data.stderr}` : '',
+      ].filter(Boolean).join('\n');
+    case 'compact_boundary':
+      return `compaction (${data.trigger || 'auto'}): ${data.preTokens ?? '?'} → ${data.postTokens ?? '?'} tokens` +
+        (data.durationMs ? ` in ${data.durationMs}ms` : '');
+    case 'informational':
+    case 'local_command_output':
+      return data.content || '';
+    case 'notification':
+      return data.text || '';
+    case 'permission_denied':
+      return `${data.toolName || 'tool'} ditolak: ${data.message || data.decisionReason || ''}`;
+    case 'task_started':
+      return `${data.subagentType || data.taskType || 'task'}: ${data.description || ''}`;
+    case 'task_progress':
+      return `${data.description || 'task'}${data.summary ? ` — ${data.summary}` : ''}` +
+        (data.lastToolName ? `\nlast tool: ${data.lastToolName}` : '');
+    case 'task_notification':
+      return `task ${data.status || ''}${data.summary ? `: ${data.summary}` : ''}`;
+    case 'session_state_changed':
+      return `session: ${data.state || '?'}`;
+    case 'model_refusal_fallback':
+      return `${data.originalModel || '?'} → ${data.fallbackModel || '?'}${data.explanation ? `\n${data.explanation}` : ''}`;
+    case 'model_refusal_no_fallback':
+      return data.content || `${data.originalModel || 'model'} refused`;
+    case 'session_writes_lost':
+      return `penulisan gagal (${data.errorCode || '?'}): ${(data.lost || []).join(', ')}`;
+    default:
+      return data.subtype || 'system event';
+  }
+}
+
+function traceTitleForSystem(data = {}) {
+  switch (data.subtype) {
+    case 'init': return '⚙ Claude Code siap';
+    case 'status': return `⚙ Status${data.status ? `: ${data.status}` : ''}`;
+    case 'api_retry': return '⟳ API retry';
+    case 'hook_started': return '🪝 Hook mulai';
+    case 'hook_progress': return '🪝 Hook berjalan';
+    case 'hook_response': return '🪝 Hook selesai';
+    case 'compact_boundary': return '🗜 Compaction';
+    case 'informational': return 'ℹ Info';
+    case 'local_command_output': return '⌘ Command output';
+    case 'notification': return '🔔 Notifikasi';
+    case 'permission_denied': return '⛔ Izin ditolak';
+    case 'task_started': return '🧩 Subagent mulai';
+    case 'task_progress': return '🧩 Subagent progress';
+    case 'task_notification': return '🧩 Subagent selesai';
+    case 'session_state_changed': return '⚙ Session state';
+    case 'model_refusal_fallback': return '↪ Model fallback';
+    case 'model_refusal_no_fallback': return '⛔ Model menolak';
+    case 'session_writes_lost': return '⚠ Penyimpanan gagal';
+    default: return `⚙ ${data.subtype || 'system'}`;
+  }
+}
+
+function toolOperationLabel(input = {}) {
+  const value =
+    input.command || input.file_path || input.path || input.notebook_path ||
+    input.query || input.pattern || input.glob || input.url ||
+    input.description || input.prompt || input.target || '';
+  return String(value).replace(/\s+/g, ' ').slice(0, 160);
+}
+
+// Prefix a trace title when the event came from a subagent (Task tool).
+function subagentPrefix(data = {}) {
+  if (!data || (!data.parentToolUseId && !data.subagentType)) return '';
+  const label = data.subagentType || 'subagent';
+  return `↳ [${label}] `;
+}
+
+// ─── Live streaming trace ────────────────────────────────────────────────────
+// Text/thinking deltas are streamed into a single live bubble per block, then
+// finalized when the full block arrives so the chat mirrors the CLI's output
+// without one bubble per token. (State vars are declared with the trace helpers
+// above so trimChatBubbles can see them.)
+
+function ensureLiveBubble(kind) {
+  const history = dom.chatHistory;
+  if (!history) return null;
+  const bubble = document.createElement('div');
+  bubble.className = `msg trace trace-${kind} trace-live`;
+  const header = document.createElement('div');
+  header.className = 'trace-header';
+  header.textContent = kind === 'thinking' ? '✻ Thinking…' : 'Claude';
+  const body = document.createElement('pre');
+  body.className = 'trace-body';
+  bubble.append(header, body);
+  const anchor = getProgressAnchorEl(history);
+  if (anchor) history.insertBefore(bubble, anchor);
+  else history.appendChild(bubble);
+  trimChatBubbles();
+  return bubble;
+}
+
+function scheduleLiveRender(which) {
+  if (which === 'thinking' && !liveThinkingRaf) {
+    liveThinkingRaf = requestAnimationFrame(() => {
+      liveThinkingRaf = null;
+      if (!liveThinkingEl) return;
+      const body = liveThinkingEl.querySelector('.trace-body');
+      if (body) body.textContent = truncateTrace(liveThinkingBuffer);
+      dom.chatHistory.scrollTop = dom.chatHistory.scrollHeight;
+    });
+  }
+  if (which === 'text' && !liveTextRaf) {
+    liveTextRaf = requestAnimationFrame(() => {
+      liveTextRaf = null;
+      if (!liveTextEl) return;
+      const body = liveTextEl.querySelector('.trace-body');
+      if (body) body.textContent = liveTextBuffer;
+      dom.chatHistory.scrollTop = dom.chatHistory.scrollHeight;
+    });
+  }
+}
+
+// Close the open thinking bubble in place (keeping whatever streamed into it)
+// without discarding the text that hasn't been painted by the pending RAF yet.
+function closeLiveThinking() {
+  if (!liveThinkingEl) return;
+  if (liveThinkingRaf) {
+    cancelAnimationFrame(liveThinkingRaf);
+    liveThinkingRaf = null;
+  }
+  liveThinkingEl.classList.remove('trace-live');
+  const header = liveThinkingEl.querySelector('.trace-header');
+  if (header) header.textContent = '✻ Thinking';
+  const body = liveThinkingEl.querySelector('.trace-body');
+  if (body && liveThinkingBuffer) body.textContent = truncateTrace(liveThinkingBuffer);
+  lastStreamedThinking = liveThinkingBuffer || null;
+  liveThinkingEl = null;
+  liveThinkingBuffer = '';
+}
+
+function appendThinkingDelta(chunk) {
+  if (!chunk) return;
+  if (!liveThinkingEl) {
+    liveThinkingEl = ensureLiveBubble('thinking');
+    liveThinkingBuffer = '';
+    // A new thinking block is starting; any stale dedupe marker is irrelevant.
+    lastStreamedThinking = null;
+  }
+  liveThinkingBuffer += chunk;
+  scheduleLiveRender('thinking');
+}
+
+function finalizeThinking(fullText) {
+  const text = fullText || liveThinkingBuffer;
+  if (!text) {
+    closeLiveThinking();
+    return;
+  }
+  // If a streamed thinking bubble was already closed elsewhere (e.g. a tool
+  // event arrived first), skip re-rendering the same block.
+  if (!liveThinkingEl && lastStreamedThinking === text) {
+    lastStreamedThinking = null;
+    return;
+  }
+  if (liveThinkingEl) {
+    if (liveThinkingRaf) {
+      cancelAnimationFrame(liveThinkingRaf);
+      liveThinkingRaf = null;
+    }
+    liveThinkingEl.classList.remove('trace-live');
+    const header = liveThinkingEl.querySelector('.trace-header');
+    if (header) header.textContent = '✻ Thinking';
+    const body = liveThinkingEl.querySelector('.trace-body');
+    if (body) body.textContent = truncateTrace(text);
+    liveThinkingEl = null;
+    lastStreamedThinking = text;
+  } else {
+    addTraceBubble('thinking', '✻ Thinking', text);
+    lastStreamedThinking = text;
+  }
+  liveThinkingBuffer = '';
+}
+
+function appendTextDelta(chunk) {
+  if (!chunk) return;
+  // Assistant text only starts after any thinking block; close the live
+  // thinking bubble so it doesn't sit "live" while text streams below it.
+  closeLiveThinking();
+  if (!liveTextEl) {
+    liveTextEl = ensureLiveBubble('text');
+    liveTextBuffer = '';
+    // A new text block is starting; any stale dedupe marker is irrelevant.
+    lastStreamedText = null;
+  }
+  liveTextBuffer += chunk;
+  scheduleLiveRender('text');
+}
+
+// Finalize the live text bubble into a normal assistant message. Returns true
+// when a live bubble existed (so the caller should not add a duplicate).
+function finalizeStreamedText(fullText) {
+  const text = fullText || liveTextBuffer;
+  if (liveTextEl) {
+    liveTextEl.remove();
+    liveTextEl = null;
+    liveTextBuffer = '';
+    if (liveTextRaf) {
+      cancelAnimationFrame(liveTextRaf);
+      liveTextRaf = null;
+    }
+    if (text) {
+      addMessage('assistant', text);
+      lastStreamedText = text;
+    }
+    return true;
+  }
+  return false;
+}
+
+// True when `text` is the block we already promoted from a live bubble, so the
+// later full-message event for the same block must not render twice.
+function consumeStreamedTextDuplicate(text) {
+  if (!text || lastStreamedText == null) return false;
+  if (text === lastStreamedText) {
+    lastStreamedText = null;
+    return true;
+  }
+  return false;
+}
+
+function resetLiveTrace() {
+  // Flush anything still streaming so the transcript keeps the last tokens.
+  if (liveTextEl && liveTextBuffer.trim()) {
+    finalizeStreamedText(liveTextBuffer);
+  }
+  liveTextEl?.remove();
+  liveTextEl = null;
+  liveTextBuffer = '';
+  if (liveTextRaf) {
+    cancelAnimationFrame(liveTextRaf);
+    liveTextRaf = null;
+  }
+  closeLiveThinking();
+  if (liveThinkingRaf) {
+    cancelAnimationFrame(liveThinkingRaf);
+    liveThinkingRaf = null;
+  }
+  lastStreamedText = null;
+  lastStreamedThinking = null;
 }
 
 // ─── Progress bubble ──────────────────────────────────────────────────────────
@@ -2295,7 +2647,10 @@ window.nyra.onAgentEvent((event) => {
       break;
     case 'claude_external:thinking':
       startClaudeRunTimer(false);
-      showProgress(`❋ Thinking: ${(event.data.thinking || '').replace(/\s+/g, ' ').slice(0, 180)}`);
+      hideProgress();
+      if (event.data.thinking) {
+        addTraceBubble('thinking', '✻ Thinking (CLI)', event.data.thinking);
+      }
       break;
     case 'claude_external:user':
       addMessage('user', event.data.text || '');
@@ -2307,13 +2662,28 @@ window.nyra.onAgentEvent((event) => {
     case 'claude_external:tool_start': {
       startClaudeRunTimer(false);
       const input = event.data.input || {};
-      const operation = input.command || input.file_path || input.path || input.query || input.pattern || event.data.toolName;
-      showProgress(`Tool ${event.data.toolName}: ${String(operation).slice(0, 180)}`);
+      const toolName = event.data.toolName || 'tool';
+      if (event.data.toolUseId) toolNameByUseId.set(event.data.toolUseId, toolName);
+      const operation = toolOperationLabel(input);
+      addTraceBubble(
+        'tool',
+        `🔧 ${toolName}${operation ? `: ${operation}` : ''}`,
+        formatTraceInput(input, event.data.inputPreview),
+      );
       break;
     }
-    case 'claude_external:tool_result':
-      showProgress(event.data.isError ? 'Tool Claude CLI gagal…' : 'Tool Claude CLI selesai…');
+    case 'claude_external:tool_result': {
+      const toolName = event.data.toolUseId ? toolNameByUseId.get(event.data.toolUseId) : null;
+      const isError = Boolean(event.data.isError);
+      addTraceBubble(
+        'result',
+        `${isError ? '✖' : '✔'} ${toolName ? `${toolName} ` : ''}${isError ? 'gagal' : 'selesai'}`,
+        event.data.output || '(tanpa output)',
+        { isError },
+      );
+      if (event.data.toolUseId) toolNameByUseId.delete(event.data.toolUseId);
       break;
+    }
     case 'claude_external:progress':
       if (event.data?.usage) {
         claudeLatestUsage = event.data.usage;
@@ -2345,6 +2715,7 @@ window.nyra.onAgentEvent((event) => {
       break;
     }
     case 'agent:started':
+      resetLiveTrace();
       startClaudeRunTimer(false);
       break;
     case 'agent:progress':
@@ -2352,15 +2723,86 @@ window.nyra.onAgentEvent((event) => {
         claudeLatestUsage = event.data.usage;
         showTokenUsage(claudeLatestUsage);
       }
+      if (event.data?.text) {
+        if (progressBubbleEl) hideProgress();
+        appendTextDelta(event.data.text);
+      }
       break;
-    case 'agent:message':
-      hideProgress();
-      if (event.data.text) addMessage('assistant', event.data.text);
-      break;
-    case 'agent:tool_start':
+    case 'agent:thinking_delta':
       startClaudeRunTimer(false);
-      showProgress(`Claude memakai tool: ${event.data.toolName}`);
+      if (progressBubbleEl) hideProgress();
+      appendThinkingDelta(event.data?.text || '');
       break;
+    case 'agent:thinking':
+      startClaudeRunTimer(false);
+      if (progressBubbleEl) hideProgress();
+      finalizeThinking(event.data?.text || '');
+      break;
+    case 'agent:thinking_tokens':
+      // Only surface the running estimate while no thinking text is streaming;
+      // otherwise it fights the live bubble for the progress slot.
+      if (event.data?.estimatedTokens != null && !liveThinkingEl) {
+        showProgress(`✻ Thinking… ~${Number(event.data.estimatedTokens).toLocaleString('id-ID')} tokens`);
+      }
+      break;
+    case 'agent:message': {
+      hideProgress();
+      const text = event.data.text || '';
+      // If deltas already streamed this block, promote the live bubble instead
+      // of adding a duplicate message; if it was already promoted (e.g. a tool
+      // call arrived mid-block), skip the duplicate full-message event.
+      if (finalizeStreamedText(text)) break;
+      if (consumeStreamedTextDuplicate(text)) break;
+      if (text) addMessage('assistant', text);
+      break;
+    }
+    case 'agent:tool_start': {
+      startClaudeRunTimer(false);
+      hideProgress();
+      const toolName = event.data.toolName || 'tool';
+      if (event.data.toolUseId) toolNameByUseId.set(event.data.toolUseId, toolName);
+      const operation = toolOperationLabel(event.data.input || {});
+      addTraceBubble(
+        'tool',
+        `${subagentPrefix(event.data)}🔧 ${toolName}${operation ? `: ${operation}` : ''}`,
+        formatTraceInput(event.data.input, event.data.inputPreview),
+      );
+      break;
+    }
+    case 'agent:tool_result': {
+      startClaudeRunTimer(false);
+      const toolName = event.data.toolUseId ? toolNameByUseId.get(event.data.toolUseId) : null;
+      const isError = Boolean(event.data.isError);
+      addTraceBubble(
+        'result',
+        `${subagentPrefix(event.data)}${isError ? '✖' : '✔'} ${toolName ? `${toolName} ` : ''}${isError ? 'gagal' : 'selesai'}`,
+        event.data.output || '(tanpa output)',
+        { isError },
+      );
+      if (event.data.toolUseId) toolNameByUseId.delete(event.data.toolUseId);
+      break;
+    }
+    case 'agent:tool_progress': {
+      const secs = Number(event.data?.elapsedSeconds) || 0;
+      const retry = event.data?.retry;
+      if (retry) {
+        showProgress(`⟳ ${event.data.toolName || 'tool'} retry ${retry.attempt}/${retry.max_retries} (${secs}s)`);
+      } else if (event.data?.heartbeat) {
+        showProgress(`⏳ ${event.data.toolName || 'tool'} berjalan… (${secs}s)`);
+      }
+      break;
+    }
+    case 'agent:tool_summary':
+      if (event.data?.summary) {
+        addTraceBubble('summary', '📋 Ringkasan tool', event.data.summary);
+      }
+      break;
+    case 'agent:system': {
+      const data = event.data || {};
+      const body = formatSystemTrace(data);
+      addTraceBubble('system', traceTitleForSystem(data), body);
+      break;
+    }
     case 'agent:permission_request':
       claudePermissionRequestId = event.data.requestId;
       showInlineApproval({
@@ -2388,6 +2830,7 @@ window.nyra.onAgentEvent((event) => {
       setThinkingStep(null);
       setState('listening');
       claudeCurrentTaskId = null;
+      resetLiveTrace();
       addMessage('assistant', '完了したよ。', summary ? `DONE (${summary})` : 'DONE');
       speakAgentNotice('作業が終わったよ');
       break;
@@ -2402,6 +2845,10 @@ window.nyra.onAgentEvent((event) => {
       setThinkingStep(null);
       setState('listening');
       claudeCurrentTaskId = null;
+      resetLiveTrace();
+      if (event.data?.error) {
+        addTraceBubble('error', '✖ Task gagal', event.data.error, { isError: true });
+      }
       addMessage('assistant', '失敗したよ。', summary ? `FAILED (${summary})` : 'FAILED');
       break;
     }
@@ -2417,6 +2864,7 @@ window.nyra.onAgentEvent((event) => {
       setThinkingStep(null);
       setState('listening');
       claudeCurrentTaskId = null;
+      resetLiveTrace();
       if (summary) {
         addMessage('assistant', 'キャンセルしたよ。', `Dibatalkan (${summary})`);
       }

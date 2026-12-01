@@ -1,9 +1,15 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { summarizeUsage } = require('../src/agentGateway');
+const {
+  AgentGateway,
+  summarizeUsage,
+  summarizeToolInput,
+  extractToolResultText,
+} = require('../src/agentGateway');
 const {
   ExternalClaudeMonitor,
   summarizeExternalModelUsage,
+  summarizeExternalToolResult,
 } = require('../src/externalClaudeMonitor');
 
 test('summarizeUsage aggregates modelUsage tokens and cost', () => {
@@ -155,5 +161,144 @@ test('ExternalClaudeMonitor emits realtime claude_external:progress usage on ass
   assert.equal(progressEvents[0].data.usage.inputTokens, 150);
   assert.equal(progressEvents[0].data.usage.outputTokens, 45);
   assert.equal(progressEvents[0].data.usage.totalTokens, 445);
+});
+
+test('summarizeToolInput keeps readable fields and caps long payloads', () => {
+  const longCommand = 'x'.repeat(5000);
+  const summary = summarizeToolInput({ command: longCommand, description: 'List files', other: 1 });
+  assert.equal(summary.command.length, 2000);
+  assert.equal(summary.description, 'List files');
+  assert.equal(summary.other, undefined);
+
+  // Unknown shapes fall back to a JSON preview of the first few keys.
+  const fallback = summarizeToolInput({ alpha: 'a', beta: { nested: true } });
+  assert.equal(fallback.alpha, 'a');
+  assert.equal(typeof fallback.beta, 'string');
+
+  assert.equal(summarizeToolInput(null), null);
+});
+
+test('extractToolResultText handles string, block arrays, and structured output', () => {
+  assert.equal(extractToolResultText('plain output'), 'plain output');
+  assert.equal(
+    extractToolResultText([{ type: 'text', text: 'line one' }, { type: 'text', text: 'line two' }]),
+    'line one\nline two',
+  );
+  assert.equal(
+    extractToolResultText(null, { stdout: 'stdout text', stderr: 'stderr text' }),
+    'stdout text\nstderr text',
+  );
+  assert.equal(extractToolResultText(null, null), undefined);
+  assert.equal(extractToolResultText('y'.repeat(20000)).length, 10000);
+});
+
+test('ExternalClaudeMonitor summarizes structured tool_result content', () => {
+  assert.equal(
+    summarizeExternalToolResult([{ type: 'text', text: 'done' }]),
+    'done',
+  );
+  assert.equal(summarizeExternalToolResult(null), undefined);
+});
+
+test('ExternalClaudeMonitor emits tool_start with input preview and tool_result output', () => {
+  const events = [];
+  const monitor = new ExternalClaudeMonitor({
+    store: { listProjects: () => [], audit: () => {} },
+    emitEvent: (evt) => events.push(evt),
+  });
+  const state = {
+    projectId: 'proj-1',
+    workspace: '/tmp/ws',
+    sessionId: 'sess-1',
+    activity: true,
+    lastPrompt: null,
+    startedAt: 1000,
+    lastUsage: null,
+    lastDurationMs: null,
+    turnUsage: null,
+  };
+
+  monitor.parseLine(state, JSON.stringify({
+    message: {
+      role: 'assistant',
+      content: [{
+        type: 'tool_use',
+        id: 'tool-1',
+        name: 'Bash',
+        input: { command: 'git status', description: 'Show status' },
+      }],
+    },
+  }));
+  monitor.parseLine(state, JSON.stringify({
+    message: {
+      role: 'user',
+      content: [{
+        type: 'tool_result',
+        tool_use_id: 'tool-1',
+        content: [{ type: 'text', text: 'clean tree' }],
+      }],
+    },
+  }));
+
+  const toolStart = events.find((e) => e.type === 'claude_external:tool_start');
+  assert.equal(toolStart.data.toolName, 'Bash');
+  assert.equal(toolStart.data.input.command, 'git status');
+  assert.match(toolStart.data.inputPreview, /git status/);
+
+  const toolResult = events.find((e) => e.type === 'claude_external:tool_result');
+  assert.equal(toolResult.data.toolUseId, 'tool-1');
+  assert.equal(toolResult.data.output, 'clean tree');
+  assert.equal(toolResult.data.isError, false);
+});
+
+test('gateway emits trace events for thinking, tool calls, results, and system frames', () => {
+  const events = [];
+  const auditEvents = [];
+  const gateway = new AgentGateway(
+    { audit: (taskId, type) => auditEvents.push(type) },
+    (event) => events.push(event),
+  );
+
+  gateway.event('agent:thinking', 'sess', 'task', { text: 'pondering' });
+  gateway.event('agent:thinking_delta', 'sess', 'task', { text: 'pon' });
+  gateway.event('agent:tool_progress', 'sess', 'task', { toolName: 'Bash' });
+  gateway.event('agent:tool_start', 'sess', 'task', { toolName: 'Bash' });
+  gateway.event('agent:system', 'sess', 'task', { subtype: 'init' });
+
+  // High-frequency stream events must not hit the audit table, while full
+  // blocks and lifecycle events still do.
+  assert.deepEqual(auditEvents, ['agent:thinking', 'agent:tool_start', 'agent:system']);
+
+  // System trace extraction covers representative subtypes.
+  const traceState = {};
+  gateway.emitSystemTrace('sess', 'task', {
+    type: 'system',
+    subtype: 'init',
+    model: 'claude-sonnet',
+    cwd: '/tmp/ws',
+    permissionMode: 'default',
+    claude_code_version: '2.1.0',
+    tools: ['Bash', 'Read'],
+    mcp_servers: [{ name: 'fs', status: 'connected' }],
+  }, traceState);
+  // A second init in the same task is suppressed.
+  gateway.emitSystemTrace('sess', 'task', { type: 'system', subtype: 'init' }, traceState);
+  gateway.emitSystemTrace('sess', 'task', {
+    type: 'system',
+    subtype: 'api_retry',
+    attempt: 1,
+    max_retries: 3,
+    retry_delay_ms: 500,
+    error_status: 529,
+  }, traceState);
+
+  const initEvents = events.filter((e) => e.data?.subtype === 'init' && e.data?.model);
+  assert.equal(initEvents.length, 1);
+  assert.equal(initEvents[0].data.model, 'claude-sonnet');
+  assert.deepEqual(initEvents[0].data.tools, ['Bash', 'Read']);
+
+  const retry = events.find((e) => e.data?.subtype === 'api_retry');
+  assert.equal(retry.data.attempt, 1);
+  assert.equal(retry.data.errorStatus, 529);
 });
 

@@ -196,6 +196,85 @@ html, body {
   50%      { opacity: 1; }
 }
 
+/* ── Claude Code trace bubbles (tool calls / output / thinking / system) ─── */
+
+.msg.trace {
+  align-self: stretch;
+  max-width: 100%;
+  padding: 5px 9px;
+  border-radius: 8px;
+  border-left: none;
+  background: none;
+  font-size: 16px;
+  line-height: 1.35;
+  user-select: text;
+}
+
+.msg.trace .trace-header {
+  color: #d8c6ff;
+  font-size: 15pxpx;
+  font-weight: 600;
+  word-break: break-word;
+}
+
+.msg.trace .trace-body {
+  margin: 3px 0 0;
+  padding: 0;
+  max-height: 160px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: 'JetBrains Mono', 'Fira Code', Consolas, monospace;
+  font-size: 15px;
+  line-height: 1.35;
+  color: #c4b4e8;
+  opacity: 0.92;
+}
+
+.msg.trace .trace-body::-webkit-scrollbar {
+  width: 4px;
+}
+.msg.trace .trace-body::-webkit-scrollbar-thumb {
+  background: none;
+  border-radius: 2px;
+}
+
+.msg.trace-thinking {
+  border-left-color: none;
+  background: none;
+}
+.msg.trace-thinking .trace-header { color: #f0d29a; }
+.msg.trace-thinking .trace-body { color: #dcc7a0; }
+
+.msg.trace-result {
+  background: none;
+}
+.msg.trace-result .trace-header { color: white; }
+
+.msg.trace-system {
+  background: rgb(37, 159, 0);
+}
+.msg.trace-system .trace-header { color: #b8ccff; }
+
+.msg.trace-summary {
+  background: none;
+}
+.msg.trace-summary .trace-header { color: #f2b8dc; }
+
+.msg.trace-text {
+  background: none;
+}
+.msg.trace-text .trace-body { color: #e8d8ff; }
+
+.msg.trace-error {
+  background: none;
+}
+.msg.trace-error .trace-header { color: #ffb0b0; }
+
+.msg.trace-live .trace-header {
+  animation: progress-pulse 1.4s ease-in-out infinite;
+}
+
 /* ── Input row ───────────────────────────────────────────────────────────── */
 
 #input-row {
@@ -448,36 +527,34 @@ html, body {
 .msg-main.markdown h2,
 .msg-main.markdown h3,
 .msg-main.markdown h4 { margin: 8px 0 4px; line-height: 1.25; }
-.msg-main.markdown h1 { font-size: 1.35em; }
-.msg-main.markdown h2 { font-size: 1.22em; }
-.msg-main.markdown h3 { font-size: 1.12em; }
+.msg-main.markdown h1 { font-size: 2em; }
+.msg-main.markdown h2 { font-size: 2em; }
+.msg-main.markdown h3 { font-size: 2em; }
 .msg-main.markdown ul,
 .msg-main.markdown ol { margin: 4px 0 6px; padding-left: 22px; }
 .msg-main.markdown li { margin: 2px 0; }
 .msg-main.markdown blockquote {
   margin: 6px 0;
   padding-left: 10px;
-  border-left: 3px solid rgba(200, 170, 255, 0.55);
+  border-left: none;
   color: #d9c8ff;
 }
 .msg-main.markdown code {
   padding: 1px 4px;
   border-radius: 5px;
-  background: rgba(180, 130, 255, 0.14);
   font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-  font-size: 0.88em;
+  font-size: 1.3em;
 }
 .msg-main.markdown pre {
   margin: 6px 0;
   padding: 8px;
   overflow-x: auto;
-  border: 1px solid rgba(200, 170, 255, 0.18);
+  border: none;
   border-radius: 8px;
-  background: rgba(20, 10, 35, 0.75);
 }
-.msg-main.markdown pre code { padding: 0; background: transparent; }
-.msg-main.markdown a { color: #caaaff; text-decoration: underline; }
-.msg-main.markdown table { border-collapse: collapse; margin: 6px 0; font-size: 0.9em; }
+.msg-main.markdown pre code { padding: 0; background: none; }
+.msg-main.markdown a { color: black; text-decoration: none; }
+.msg-main.markdown table { border-collapse: collapse; margin: 6px 0; font-size: 1.3em; }
 .msg-main.markdown th,
-.msg-main.markdown td { border: 1px solid rgba(200, 170, 255, 0.25); padding: 4px 6px; }
-.msg-main.markdown hr { border: 0; border-top: 1px solid rgba(200, 170, 255, 0.25); }
+.msg-main.markdown td { border: none; padding: 4px 6px; }
+.msg-main.markdown hr { border: 0; border-top: none; }

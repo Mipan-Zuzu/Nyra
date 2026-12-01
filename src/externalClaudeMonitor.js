@@ -1,5 +1,6 @@
 const fs = require('fs');
 const path = require('path');
+const { summarizeToolInput } = require('./agentGateway');
 
 function summarizeExternalModelUsage(modelUsage, totalCostUSD = null) {
   if (!modelUsage || typeof modelUsage !== 'object') return null;
@@ -36,6 +37,41 @@ function summarizeExternalModelUsage(modelUsage, totalCostUSD = null) {
     costUSD: typeof totalCostUSD === 'number' ? totalCostUSD : null,
   };
 }
+
+function summarizeExternalToolResult(content) {
+  if (typeof content === 'string') return content.slice(0, 10000);
+  if (Array.isArray(content)) {
+    const parts = [];
+    for (const item of content) {
+      if (typeof item === 'string') parts.push(item);
+      else if (item && typeof item === 'object') {
+        if (typeof item.text === 'string') parts.push(item.text);
+        else if (item.type === 'tool_reference' && item.tool_name) parts.push(`[tool_reference: ${item.tool_name}]`);
+        else {
+          try { parts.push(JSON.stringify(item)); } catch {}
+        }
+      }
+    }
+    const joined = parts.join('\n').trim();
+    if (joined) return joined.slice(0, 10000);
+  }
+  return undefined;
+}
+
+function safeJsonPreview(value, maxLen = 4000) {
+  try {
+    const text = JSON.stringify(value, null, 2);
+    if (typeof text !== 'string') return null;
+    return text.length > maxLen ? `${text.slice(0, maxLen)}\n… (truncated)` : text;
+  } catch {
+    return null;
+  }
+}
+
+// Keep only the fields the renderer reads so large tool inputs (edits, writes)
+// aren't copied across IPC; the full payload is already in the transcript.
+// Reuses the gateway's summarizer so both paths agree on what's shown.
+const summarizeExternalToolInput = summarizeToolInput;
 
 class ExternalClaudeMonitor {
   constructor({ store, emitEvent, pollMs = 1500 }) {
@@ -352,7 +388,7 @@ class ExternalClaudeMonitor {
             this.emitExternal(state.projectId, state.sessionId, 'claude_external:tool_result', {
               toolUseId: block.tool_use_id,
               isError,
-              output: typeof block.content === 'string' ? block.content.slice(0, 10000) : undefined,
+              output: summarizeExternalToolResult(block.content),
             });
           }
         }
@@ -414,7 +450,8 @@ class ExternalClaudeMonitor {
             this.emitExternal(state.projectId, state.sessionId, 'claude_external:tool_start', {
               toolName: block.name,
               toolUseId: block.id,
-              input: block.input,
+              input: summarizeExternalToolInput(block.input),
+              inputPreview: safeJsonPreview(block.input, 4000),
             });
           }
         }
@@ -429,4 +466,8 @@ class ExternalClaudeMonitor {
   }
 }
 
-module.exports = { ExternalClaudeMonitor, summarizeExternalModelUsage };
+module.exports = {
+  ExternalClaudeMonitor,
+  summarizeExternalModelUsage,
+  summarizeExternalToolResult,
+};

@@ -19,20 +19,86 @@ function loadSdk() {
   return sdkPromise;
 }
 
-// The renderer displays a single short "operation" string per tool call. Keep
-// only the fields it reads so large tool inputs aren't copied across IPC or
-// held in memory longer than needed.
+// Keep readable tool input fields for the renderer trace view while capping
+// large payloads so IPC and memory stay bounded.
 function summarizeToolInput(input) {
   if (!input || typeof input !== 'object') return input ?? null;
-  const pick = ['command', 'file_path', 'path', 'query', 'pattern', 'target'];
+  const pick = [
+    'command', 'description', 'file_path', 'path', 'notebook_path',
+    'query', 'pattern', 'glob', 'target', 'url', 'prompt',
+    'subagent_type', 'skill', 'args', 'old_string', 'new_string', 'content',
+  ];
+  const longKeys = new Set(['command', 'prompt', 'old_string', 'new_string', 'content']);
   const summary = {};
   for (const key of pick) {
     if (input[key] != null) {
       const value = input[key];
-      summary[key] = typeof value === 'string' ? value.slice(0, 500) : value;
+      const maxLen = longKeys.has(key) ? 2000 : 500;
+      summary[key] = typeof value === 'string' ? value.slice(0, maxLen) : value;
+    }
+  }
+  if (Object.keys(summary).length === 0) {
+    for (const [key, value] of Object.entries(input).slice(0, 6)) {
+      if (value == null) continue;
+      if (typeof value === 'string') {
+        summary[key] = value.slice(0, 500);
+      } else if (typeof value === 'number' || typeof value === 'boolean') {
+        summary[key] = value;
+      } else {
+        try {
+          summary[key] = JSON.stringify(value).slice(0, 500);
+        } catch {}
+      }
     }
   }
   return summary;
+}
+
+function clipText(value, maxLen) {
+  if (typeof value !== 'string' || !value) return null;
+  return value.length > maxLen ? value.slice(0, maxLen) : value;
+}
+
+function safeJsonPreview(value, maxLen = 4000) {
+  try {
+    const text = JSON.stringify(value, null, 2);
+    if (typeof text !== 'string') return null;
+    return text.length > maxLen ? `${text.slice(0, maxLen)}\n… (truncated)` : text;
+  } catch {
+    return null;
+  }
+}
+
+function extractToolResultText(content, toolUseResult = null) {
+  if (typeof content === 'string') {
+    return content.slice(0, 10000);
+  }
+  if (Array.isArray(content)) {
+    const parts = [];
+    for (const item of content) {
+      if (typeof item === 'string') {
+        parts.push(item);
+      } else if (item && typeof item === 'object') {
+        if (typeof item.text === 'string') parts.push(item.text);
+        else if (item.type === 'tool_reference' && item.tool_name) parts.push(`[tool_reference: ${item.tool_name}]`);
+        else {
+          try { parts.push(JSON.stringify(item)); } catch {}
+        }
+      }
+    }
+    const joined = parts.join('\n').trim();
+    if (joined) return joined.slice(0, 10000);
+  }
+  if (typeof toolUseResult === 'string' && toolUseResult) {
+    return toolUseResult.slice(0, 10000);
+  }
+  if (toolUseResult && typeof toolUseResult === 'object') {
+    const stdout = typeof toolUseResult.stdout === 'string' ? toolUseResult.stdout : '';
+    const stderr = typeof toolUseResult.stderr === 'string' ? toolUseResult.stderr : '';
+    const combined = [stdout, stderr].filter(Boolean).join('\n').trim();
+    if (combined) return combined.slice(0, 10000);
+  }
+  return undefined;
 }
 
 function summarizeUsage(resultMessage) {
@@ -172,15 +238,210 @@ class AgentGateway {
       taskId,
       data,
     };
-    // Streaming deltas (agent:progress) can fire per token; auditing each one
-    // would mean a SQLite INSERT per token and unbounded DB growth. Only audit
-    // meaningful state transitions.
-    if (type !== 'agent:progress') {
+    // Streaming deltas (text/thinking per token) and tool heartbeats can fire
+    // per token; auditing them would mean a SQLite INSERT per token and
+    // unbounded DB growth. Only audit meaningful state transitions (a full
+    // thinking block still gets an audit row; its per-token deltas do not).
+    if (
+      type !== 'agent:progress' &&
+      type !== 'agent:thinking_delta' &&
+      type !== 'agent:thinking_tokens' &&
+      type !== 'agent:tool_progress' &&
+      type !== 'agent:stream_start'
+    ) {
       this.store.audit(taskId, type, {
         dataFields: Object.keys(data),
       });
     }
     this.emitEvent(event);
+  }
+
+  // Surface the non-message system frames (init, status, retries, hooks,
+  // notifications, compaction, …) so the chat can show what Claude Code is
+  // actually doing instead of hiding them. `traceState` dedupes frames the CLI
+  // re-sends every turn (init, repeated status) so the transcript stays readable.
+  emitSystemTrace(sessionId, taskId, message, traceState = {}) {
+    const subtype = message.subtype;
+    switch (subtype) {
+      case 'init': {
+        // init is re-emitted at the start of every turn; only show the first.
+        if (traceState.initSent) return;
+        traceState.initSent = true;
+        this.event('agent:system', sessionId, taskId, {
+          subtype,
+          model: message.model || null,
+          cwd: message.cwd || null,
+          permissionMode: message.permissionMode || null,
+          claudeCodeVersion: message.claude_code_version || null,
+          tools: Array.isArray(message.tools) ? message.tools.slice(0, 60) : [],
+          mcpServers: Array.isArray(message.mcp_servers)
+            ? message.mcp_servers.map((s) => ({ name: s.name, status: s.status })).slice(0, 20)
+            : [],
+        });
+        break;
+      }
+      case 'status': {
+        // Suppress the bare per-turn "requesting" ping; keep meaningful state.
+        if (!message.status && !message.compact_result) return;
+        const key = `${message.status || ''}:${message.compact_result || ''}`;
+        if (traceState.lastStatus === key) return;
+        traceState.lastStatus = key;
+        this.event('agent:system', sessionId, taskId, {
+          subtype,
+          status: message.status || null,
+          compactResult: message.compact_result || null,
+          compactError: message.compact_error || null,
+        });
+        break;
+      }
+      case 'api_retry':
+        this.event('agent:system', sessionId, taskId, {
+          subtype,
+          attempt: message.attempt ?? null,
+          maxRetries: message.max_retries ?? null,
+          retryDelayMs: message.retry_delay_ms ?? null,
+          errorStatus: message.error_status ?? null,
+          error: message.error || null,
+        });
+        break;
+      case 'hook_started':
+        this.event('agent:system', sessionId, taskId, {
+          subtype,
+          hookName: message.hook_name || null,
+          hookEvent: message.hook_event || null,
+        });
+        break;
+      case 'hook_progress':
+        this.event('agent:system', sessionId, taskId, {
+          subtype,
+          hookName: message.hook_name || null,
+          hookEvent: message.hook_event || null,
+          output: clipText(message.output || message.stdout, 2000),
+        });
+        break;
+      case 'hook_response':
+        this.event('agent:system', sessionId, taskId, {
+          subtype,
+          hookName: message.hook_name || null,
+          hookEvent: message.hook_event || null,
+          outcome: message.outcome || null,
+          exitCode: message.exit_code ?? null,
+          output: clipText(message.output || message.stdout, 2000),
+          stderr: clipText(message.stderr, 2000),
+        });
+        break;
+      case 'compact_boundary': {
+        const meta = message.compact_metadata || {};
+        this.event('agent:system', sessionId, taskId, {
+          subtype,
+          trigger: meta.trigger || null,
+          preTokens: meta.pre_tokens ?? null,
+          postTokens: meta.post_tokens ?? null,
+          durationMs: meta.duration_ms ?? null,
+        });
+        break;
+      }
+      case 'informational':
+        this.event('agent:system', sessionId, taskId, {
+          subtype,
+          content: clipText(message.content, 4000),
+          level: message.level || 'info',
+        });
+        break;
+      case 'local_command_output':
+        this.event('agent:system', sessionId, taskId, {
+          subtype,
+          content: clipText(message.content, 4000),
+        });
+        break;
+      case 'notification':
+        this.event('agent:system', sessionId, taskId, {
+          subtype,
+          text: clipText(message.text, 2000),
+          priority: message.priority || 'medium',
+        });
+        break;
+      case 'permission_denied':
+        this.event('agent:system', sessionId, taskId, {
+          subtype,
+          toolName: message.tool_name || null,
+          message: clipText(message.message, 2000),
+          decisionReason: message.decision_reason || null,
+        });
+        break;
+      case 'thinking_tokens':
+        this.event('agent:thinking_tokens', sessionId, taskId, {
+          estimatedTokens: message.estimated_tokens ?? null,
+          delta: message.estimated_tokens_delta ?? null,
+        });
+        break;
+      case 'task_started':
+        this.event('agent:system', sessionId, taskId, {
+          subtype,
+          description: message.description || null,
+          subagentType: message.subagent_type || null,
+          taskType: message.task_type || null,
+        });
+        break;
+      case 'task_progress': {
+        // Progress fires repeatedly with the same summary; only emit changes.
+        const key = `${message.task_id || ''}:${message.summary || ''}:${message.last_tool_name || ''}:${message.usage?.tool_uses ?? ''}`;
+        if (traceState.lastTaskProgress === key) return;
+        traceState.lastTaskProgress = key;
+        this.event('agent:system', sessionId, taskId, {
+          subtype,
+          description: message.description || null,
+          summary: message.summary || null,
+          lastToolName: message.last_tool_name || null,
+          usage: message.usage || null,
+        });
+        break;
+      }
+      case 'task_notification':
+        this.event('agent:system', sessionId, taskId, {
+          subtype,
+          status: message.status || null,
+          summary: message.summary || null,
+          usage: message.usage || null,
+        });
+        break;
+      case 'session_state_changed': {
+        if (traceState.lastSessionState === message.state) return;
+        traceState.lastSessionState = message.state;
+        this.event('agent:system', sessionId, taskId, {
+          subtype,
+          state: message.state || null,
+        });
+        break;
+      }
+      case 'model_refusal_fallback':
+        this.event('agent:system', sessionId, taskId, {
+          subtype,
+          originalModel: message.original_model || null,
+          fallbackModel: message.fallback_model || null,
+          explanation: message.api_refusal_explanation || null,
+        });
+        break;
+      case 'model_refusal_no_fallback':
+        this.event('agent:system', sessionId, taskId, {
+          subtype,
+          originalModel: message.original_model || null,
+          content: clipText(message.content, 2000),
+        });
+        break;
+      case 'session_writes_lost':
+        this.event('agent:system', sessionId, taskId, {
+          subtype,
+          errorCode: message.error_code || null,
+          lost: Array.isArray(message.lost) ? message.lost : [],
+        });
+        break;
+      default:
+        // Unknown/new subtypes: still surface a minimal trace rather than
+        // silently dropping them.
+        this.event('agent:system', sessionId, taskId, { subtype: subtype || 'unknown' });
+        break;
+    }
   }
 
   async startTask({ projectId, sessionId, prompt }) {
@@ -304,6 +565,7 @@ class AgentGateway {
     let completionError = null;
     let successfulResult = false;
     let lastResultMessage = null;
+    const traceState = {};
     const liveUsage = {
       completedInput: 0,
       completedOutput: 0,
@@ -348,6 +610,7 @@ class AgentGateway {
         if (message.subtype === 'init' && message.session_id) {
           this.store.updateSession(session.id, { claudeSessionId: message.session_id });
         }
+        this.emitSystemTrace(session.id, task.id, message, traceState);
       }
 
       if (message.type === 'assistant') {
@@ -370,27 +633,85 @@ class AgentGateway {
         emitLiveUsage();
 
         const content = message.message?.content || message.content || [];
+        const subagent = message.parent_tool_use_id
+          ? {
+            parentToolUseId: message.parent_tool_use_id,
+            agentId: message.agent_id || null,
+            subagentType: message.subagent_type || null,
+          }
+          : null;
+
         for (const block of Array.isArray(content) ? content : []) {
           if (block.type === 'text' && block.text) {
-            this.event('agent:message', session.id, task.id, { role: 'assistant', text: block.text });
+            this.event('agent:message', session.id, task.id, {
+              role: 'assistant',
+              text: block.text,
+              ...(subagent || {}),
+            });
+          }
+          if (block.type === 'thinking' && (block.thinking || block.text)) {
+            const thinking = block.thinking || block.text;
+            this.event('agent:thinking', session.id, task.id, {
+              text: thinking,
+              signature: block.signature || null,
+              ...(subagent || {}),
+            });
+          }
+          if (block.type === 'redacted_thinking') {
+            this.event('agent:thinking', session.id, task.id, {
+              text: '[redacted thinking block]',
+              redacted: true,
+              ...(subagent || {}),
+            });
           }
           if (block.type === 'tool_use') {
             this.event('agent:tool_start', session.id, task.id, {
               toolName: block.name,
               toolUseId: block.id,
-              // The renderer only shows a short operation string; don't ship
-              // (and retain) the full tool input payload across IPC.
               input: summarizeToolInput(block.input),
-            });
-          }
-          if (block.type === 'tool_result') {
-            this.event('agent:tool_result', session.id, task.id, {
-              toolUseId: block.tool_use_id,
-              isError: Boolean(block.is_error),
-              output: typeof block.content === 'string' ? block.content.slice(0, 10000) : undefined,
+              inputPreview: safeJsonPreview(block.input, 4000),
+              ...(subagent || {}),
             });
           }
         }
+      }
+
+      // Tool results are delivered back to the model as `user` messages. Show
+      // them so the chat mirrors what Claude Code actually received.
+      if (message.type === 'user') {
+        const content = message.message?.content;
+        if (Array.isArray(content)) {
+          for (const block of content) {
+            if (block && block.type === 'tool_result') {
+              this.event('agent:tool_result', session.id, task.id, {
+                toolUseId: block.tool_use_id,
+                isError: Boolean(block.is_error),
+                output: extractToolResultText(block.content, message.tool_use_result),
+                parentToolUseId: message.parent_tool_use_id || null,
+              });
+            }
+          }
+        }
+      }
+
+      if (message.type === 'tool_progress') {
+        this.event('agent:tool_progress', session.id, task.id, {
+          toolName: message.tool_name,
+          toolUseId: message.tool_use_id,
+          elapsedSeconds: message.elapsed_time_seconds,
+          heartbeat: Boolean(message.heartbeat),
+          subagentType: message.subagent_type || null,
+          retry: message.subagent_retry || null,
+        });
+      }
+
+      if (message.type === 'tool_use_summary' && message.summary) {
+        this.event('agent:tool_summary', session.id, task.id, {
+          summary: message.summary,
+          toolUseIds: Array.isArray(message.preceding_tool_use_ids)
+            ? message.preceding_tool_use_ids.slice(0, 20)
+            : [],
+        });
       }
 
       if (message.type === 'stream_event') {
@@ -412,7 +733,16 @@ class AgentGateway {
         }
         const delta = ev?.delta;
         if (delta?.type === 'text_delta' && delta.text) {
-          this.event('agent:progress', session.id, task.id, { text: delta.text });
+          this.event('agent:progress', session.id, task.id, {
+            text: delta.text,
+            parentToolUseId: message.parent_tool_use_id || null,
+          });
+        }
+        if (delta?.type === 'thinking_delta' && delta.thinking) {
+          this.event('agent:thinking_delta', session.id, task.id, {
+            text: delta.thinking,
+            parentToolUseId: message.parent_tool_use_id || null,
+          });
         }
       }
 
@@ -576,4 +906,10 @@ class AgentGateway {
   }
 }
 
-module.exports = { AgentGateway, TASK_STATUSES, summarizeUsage };
+module.exports = {
+  AgentGateway,
+  TASK_STATUSES,
+  summarizeUsage,
+  summarizeToolInput,
+  extractToolResultText,
+};
