@@ -766,7 +766,11 @@ function addMessage(role, text, translation = null) {
     bubble.appendChild(translationLine);
   }
 
-  history.appendChild(bubble);
+  if (progressBubbleEl?.parentNode) {
+    history.insertBefore(bubble, progressBubbleEl);
+  } else {
+    history.appendChild(bubble);
+  }
   history.scrollTop = history.scrollHeight;
 }
 
@@ -780,16 +784,25 @@ function showProgress(label) {
   if (!progressBubbleEl) {
     progressBubbleEl = document.createElement('div');
     progressBubbleEl.className = 'msg progress';
-    history.appendChild(progressBubbleEl);
   }
 
   progressBubbleEl.textContent = label;
+
+  // Always keep the live thinking status as the final item. Messages inserted
+  // while Claude is working go above it instead of pushing it up/down.
+  if (progressBubbleEl.parentNode !== history) {
+    history.appendChild(progressBubbleEl);
+  } else {
+    history.appendChild(progressBubbleEl);
+  }
   history.scrollTop = history.scrollHeight;
 }
 
 function hideProgress() {
   progressBubbleEl?.remove();
   progressBubbleEl = null;
+  const history = document.getElementById('chat-history');
+  history.scrollTop = history.scrollHeight;
 }
 
 let approvalBubbleEl = null;
@@ -829,7 +842,11 @@ function showInlineApproval(data) {
   cancel.onclick = () => resolveClaudePermission('CANCEL');
   actions.append(approve, decline, cancel);
   bubble.append(title, tool, operation, risk, actions);
-  history.appendChild(bubble);
+  if (progressBubbleEl?.parentNode) {
+    history.insertBefore(bubble, progressBubbleEl);
+  } else {
+    history.appendChild(bubble);
+  }
   history.scrollTop = history.scrollHeight;
   approvalBubbleEl = bubble;
 }
@@ -975,6 +992,26 @@ async function runVisionFlow(userPrompt) {
 // ─── Main input pipeline ──────────────────────────────────────────────────────
 
 async function handleUserInput(text) {
+  if (/^\s*\/auto\s*$/i.test(text)) {
+    addMessage('user', text);
+    try {
+      await setClaudeApprovalMode('AUTO');
+      addMessage('assistant', '自動承認モードに切り替えたよ。', 'Mode AUTO: semua permission Claude akan disetujui otomatis.');
+    } catch (err) {
+      addMessage('assistant', 'モードを切り替えできなかったよ。', `Gagal mengaktifkan mode AUTO: ${err.message}`);
+    }
+    return;
+  }
+  if (/^\s*\/manual\s*$/i.test(text)) {
+    addMessage('user', text);
+    try {
+      await setClaudeApprovalMode('MANUAL');
+      addMessage('assistant', '手動承認モードに切り替えたよ。', 'Mode MANUAL: permission Claude akan menunggu persetujuanmu.');
+    } catch (err) {
+      addMessage('assistant', 'モードを切り替えできなかったよ。', `Gagal mengaktifkan mode MANUAL: ${err.message}`);
+    }
+    return;
+  }
   if (/^\s*(?:\/cancel|\/stop)\s*$/i.test(text)) {
     addMessage('user', text);
     await cancelClaudeFromChat();
@@ -1738,10 +1775,31 @@ let claudeExternalActive = false;
 let claudeExternalSessionId = null;
 let claudeExternalProjectId = null;
 let claudeExternalBoundSessionId = null;
+let claudeApprovalMode = 'MANUAL';
 
 try {
   claudeProjectId = localStorage.getItem('nyra_claude_project_id') || null;
+  claudeApprovalMode = (localStorage.getItem('nyra_claude_approval_mode') || 'MANUAL').toUpperCase() === 'AUTO' ? 'AUTO' : 'MANUAL';
 } catch {}
+
+async function setClaudeApprovalMode(mode) {
+  const normalized = String(mode).toUpperCase() === 'AUTO' ? 'AUTO' : 'MANUAL';
+  const result = await window.nyra.setAgentApprovalMode(normalized);
+  if (!result.ok) throw new Error(result.error);
+  claudeApprovalMode = normalized;
+  try { localStorage.setItem('nyra_claude_approval_mode', normalized); } catch {}
+  return normalized;
+}
+
+async function initializeClaudeApprovalMode() {
+  try {
+    await setClaudeApprovalMode(claudeApprovalMode);
+  } catch (err) {
+    console.warn('[Claude approval mode]', err.message);
+  }
+}
+
+initializeClaudeApprovalMode();
 
 async function ensureClaudeChatSession() {
   if (
@@ -1988,6 +2046,7 @@ window.nyra.onAgentEvent((event) => {
     case 'agent:cancelled':
       deactivateClaudeApprovalVoice();
       hideInlineApproval();
+      hideProgress();
       setThinkingStep(null);
       setState('listening');
       claudeCurrentTaskId = null;

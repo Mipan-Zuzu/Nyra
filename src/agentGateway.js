@@ -12,6 +12,7 @@ class AgentGateway {
     this.emitEvent = emitEvent;
     this.activeTasks = new Map();
     this.pendingPermissions = new Map();
+    this.approvalMode = 'MANUAL';
   }
 
   canonicalWorkspace(inputPath) {
@@ -146,6 +147,23 @@ class AgentGateway {
       }
 
       const approval = this.store.createApproval(task.id, session.id, toolName, input);
+
+      if (this.approvalMode === 'AUTO') {
+        this.store.resolveApproval(approval.id, 'APPROVED');
+        this.store.updateTask(task.id, { status: 'RUNNING' });
+        this.store.updateSession(session.id, { status: 'RUNNING' });
+        this.event('agent:permission_resolved', session.id, task.id, {
+          requestId: approval.id,
+          status: 'APPROVED',
+          reason: 'Auto approved',
+        });
+        return {
+          behavior: 'allow',
+          updatedInput: input,
+          updatedPermissions: [],
+        };
+      }
+
       let resolveDecision;
       const decisionPromise = new Promise((resolve) => { resolveDecision = resolve; });
       const pending = {
@@ -340,6 +358,24 @@ class AgentGateway {
 
   getTask(taskId) {
     return this.store.getTask(taskId);
+  }
+
+  setApprovalMode(mode) {
+    const normalized = typeof mode === 'string' ? mode.trim().toUpperCase() : '';
+    if (!['AUTO', 'MANUAL'].includes(normalized)) throw new Error('invalid_approval_mode');
+    this.approvalMode = normalized;
+
+    if (normalized === 'AUTO') {
+      for (const [requestId] of this.pendingPermissions.entries()) {
+        this.resolvePermission(requestId, 'APPROVE', 'Auto approved');
+      }
+    }
+
+    return { mode: normalized, pendingApproved: normalized === 'AUTO' };
+  }
+
+  getApprovalMode() {
+    return this.approvalMode;
   }
 }
 

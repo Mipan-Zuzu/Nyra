@@ -26,6 +26,8 @@ contextBridge.exposeInMainWorld('nyra', {
   startAgentTask: (payload) => ipcRenderer.invoke('agent:start-task', payload),
   cancelAgentTask: (taskId) => ipcRenderer.invoke('agent:cancel-task', taskId),
   resolveAgentPermission: (payload) => ipcRenderer.invoke('agent:resolve-permission', payload),
+  getAgentApprovalMode: () => ipcRenderer.invoke('agent:get-approval-mode'),
+  setAgentApprovalMode: (mode) => ipcRenderer.invoke('agent:set-approval-mode', mode),
   listAgentTasks: (sessionId) => ipcRenderer.invoke('agent:list-tasks', sessionId),
   onAgentEvent: (listener) => {
     const handler = (_event, agentEvent) => listener(agentEvent);

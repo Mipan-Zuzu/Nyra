@@ -799,6 +799,19 @@ ipcMain.handle("agent:resolve-permission", async (_event, payload) => {
   }
 });
 
+ipcMain.handle("agent:get-approval-mode", async () => {
+  return { ok: true, mode: agentGateway.getApprovalMode() };
+});
+
+ipcMain.handle("agent:set-approval-mode", async (_event, mode) => {
+  try {
+    const result = agentGateway.setApprovalMode(mode);
+    return { ok: true, ...result };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+});
+
 ipcMain.handle("agent:list-tasks", async (_event, sessionId) => {
   try {
     return { ok: true, tasks: agentGateway.listTasks(sessionId) };

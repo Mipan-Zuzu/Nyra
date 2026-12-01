@@ -39,6 +39,20 @@ test('gateway canonicalizes workspace and rejects non-directory paths', () => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test('gateway switches between manual and automatic approval modes', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nyra-mode-'));
+  const store = new AgentStore(path.join(dir, 'test.sqlite'));
+  const gateway = new AgentGateway(store, () => {});
+
+  assert.equal(gateway.getApprovalMode(), 'MANUAL');
+  assert.equal(gateway.setApprovalMode('AUTO').mode, 'AUTO');
+  assert.equal(gateway.setApprovalMode('manual').mode, 'MANUAL');
+  assert.throws(() => gateway.setApprovalMode('OTHER'), /invalid_approval_mode/);
+
+  store.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 test('permission resolution is fail-safe and approval becomes declined', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nyra-permission-'));
   const store = new AgentStore(path.join(dir, 'test.sqlite'));

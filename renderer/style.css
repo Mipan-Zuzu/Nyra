@@ -165,6 +165,8 @@ html, body {
 /* Live progress bubble (right-aligned) shown while Nyra is working */
 .msg.progress {
   align-self: flex-end;
+  margin-top: auto;
+  flex-shrink: 0;
   color: #cbb4ff;
   font-size: 15px;
   border-radius: 10px;
