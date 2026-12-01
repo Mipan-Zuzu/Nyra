@@ -4,15 +4,20 @@
   "description": "Desktop AI VTuber Assistant with voice, LLM, and VRM character",
   "main": "main.js",
   "scripts": {
-    "start": "electron ."
+    "start": "electron .",
+    "test": "node --test test/*.test.js"
   },
   "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "^0.3.332",
     "@google/genai": "^2.28.0",
     "@pixiv/three-vrm": "^3.1.0",
+    "better-sqlite3": "^13.2.0",
     "dotenv": "^16.4.5",
-    "electron": "^31.0.0",
     "form-data": "^4.0.0",
     "node-fetch": "^2.7.0",
     "three": "^0.166.0"
+  },
+  "devDependencies": {
+    "electron": "^45.5.0"
   }
 }

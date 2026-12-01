@@ -736,7 +736,11 @@ function parseTranslation(text) {
 }
 
 function addMessage(role, text, translation = null) {
-  conversationHistory.push({ role, content: text });
+  const parsed = parseTranslation(text);
+  const mainText = parsed.mainText;
+  const displayedTranslation = translation || parsed.translation;
+
+  conversationHistory.push({ role, content: mainText });
 
   if (conversationHistory.length > MAX_HISTORY) {
     conversationHistory.shift();
@@ -749,15 +753,15 @@ function addMessage(role, text, translation = null) {
 
   const mainLine = document.createElement('div');
   mainLine.className = 'msg-main';
-  mainLine.textContent = text;
+  mainLine.textContent = mainText;
 
   bubble.appendChild(mainLine);
 
-  if (translation) {
+  if (displayedTranslation) {
     const translationLine = document.createElement('div');
 
     translationLine.className = 'msg-translation';
-    translationLine.textContent = `Terjemahan: ${translation}`;
+    translationLine.textContent = `Terjemahan: ${displayedTranslation}`;
 
     bubble.appendChild(translationLine);
   }
@@ -788,6 +792,48 @@ function hideProgress() {
   progressBubbleEl = null;
 }
 
+let approvalBubbleEl = null;
+function hideInlineApproval() {
+  approvalBubbleEl?.remove();
+  approvalBubbleEl = null;
+}
+function showInlineApproval(data) {
+  hideInlineApproval();
+  const history = document.getElementById('chat-history');
+  const bubble = document.createElement('div');
+  bubble.className = 'msg approval-request';
+  const title = document.createElement('div');
+  title.className = 'approval-request-title';
+  title.textContent = 'Claude membutuhkan izin';
+  const tool = document.createElement('div');
+  tool.className = 'approval-request-tool';
+  tool.textContent = data.toolName || 'Tool';
+  const operation = document.createElement('pre');
+  operation.className = 'approval-request-operation';
+  operation.textContent = data.operation || data.targetPath || data.description || 'Operation details unavailable';
+  const risk = document.createElement('div');
+  risk.className = 'approval-request-risk';
+  risk.textContent = `${data.decisionReason || 'A risky operation requires approval.'} ${data.risk || ''}`;
+  const actions = document.createElement('div');
+  actions.className = 'approval-request-actions';
+  const approve = document.createElement('button');
+  approve.className = 'approve';
+  approve.textContent = 'APPROVE';
+  approve.onclick = () => resolveClaudePermission('APPROVE');
+  const decline = document.createElement('button');
+  decline.className = 'decline';
+  decline.textContent = 'DECLINE';
+  decline.onclick = () => resolveClaudePermission('DECLINE');
+  const cancel = document.createElement('button');
+  cancel.textContent = 'CANCEL TASK';
+  cancel.onclick = () => resolveClaudePermission('CANCEL');
+  actions.append(approve, decline, cancel);
+  bubble.append(title, tool, operation, risk, actions);
+  history.appendChild(bubble);
+  history.scrollTop = history.scrollHeight;
+  approvalBubbleEl = bubble;
+}
+
 // ─── Vision intent detection ─────────────────────────────────────────────────
 
 const SCREEN_WORDS =
@@ -812,7 +858,7 @@ function getVisionCommand(text) {
   }
 
   if (
-    /(analisa|analisis|periksa|cek|lihat|liat|baca|jelaskan|jelasin)\s+(?:isi\s+)?(?:tampilan|aplikasi|app|game|web(?:site)?|halaman|dokumen|kode|code)/i.test(t)
+    /(analisa|analisis|periksa|cek|lihat|liat|baca|jelaskan|jelasin)\s+(?:isi\s+)?(?:tampilan|aplikasi|app|game|web(?:ite)?|halaman|dokumen|kode|code)/i.test(t)
   ) {
     return t;
   }
@@ -929,11 +975,45 @@ async function runVisionFlow(userPrompt) {
 // ─── Main input pipeline ──────────────────────────────────────────────────────
 
 async function handleUserInput(text) {
+  if (/^\s*(?:\/cancel|\/stop)\s*$/i.test(text)) {
+    addMessage('user', text);
+    await cancelClaudeFromChat();
+    return;
+  }
+  if (/^\s*\/workspace\s*$/i.test(text)) {
+    addMessage('user', text);
+    await chooseClaudeWorkspace();
+    return;
+  }
+
   if (
     !text.trim() ||
     appState === 'thinking' ||
     appState === 'speaking'
   ) {
+    return;
+  }
+
+  const claudePrompt = text.match(/^\s*(?:\/claude|@claude|claude)\s*[:]?\s*(.+)$/i)?.[1];
+  if (/^\s*\/workspace\s*$/i.test(text)) {
+    addMessage('user', text);
+    await chooseClaudeWorkspace();
+    return;
+  }
+  if (/^\s*(?:\/cancel|\/stop)\s*$/i.test(text)) {
+    addMessage('user', text);
+    await cancelClaudeFromChat();
+    return;
+  }
+  if (claudePrompt) {
+    addMessage('user', claudePrompt);
+    await runClaudeFromChat(claudePrompt);
+    return;
+  }
+
+  if (claudeExternalActive && claudeExternalProjectId === claudeProjectId) {
+    addMessage('user', text);
+    await runClaudeFromChat(text);
     return;
   }
 
@@ -954,10 +1034,14 @@ async function handleUserInput(text) {
     const result = await window.nyra.openApp(requestedApp);
 
     const response = result.ok
-      ? `Oke, ${requestedApp} sudah dibuka.`
+      ? `「${requestedApp}」を開いたよ。`
+      : `ごめん、「${requestedApp}」を開けなかったよ。`;
+
+    const translation = result.ok
+      ? `${requestedApp} sudah dibuka.`
       : `Maaf, aku belum bisa membuka ${requestedApp}.`;
 
-    addMessage('assistant', response);
+    addMessage('assistant', response, translation);
     setState('listening');
     return;
   }
@@ -983,10 +1067,7 @@ async function handleUserInput(text) {
   if (!llmResult.ok) {
     console.error('[Pipeline] LLM failed:', llmResult.error);
 
-    addMessage(
-      'assistant',
-      'eh, ada yang error nih… coba lagi ya~',
-    );
+    addMessage('assistant', 'Claudeを開始できなかったよ。', `Claude gagal dimulai: ${result.error}`);
 
     setState('listening');
     return;
@@ -1192,10 +1273,15 @@ let micSource = null;
 let silenceStartedAt = 0;
 let speechStarted = false;
 let autoListeningEnabled = false;
+let approvalVoiceMode = false;
+let approvalVoiceTimer = null;
+let approvalMicWasDisabled = false;
+let approvalVoicePromptedAt = 0;
 
 const VAD_THRESHOLD = 0.065;
 const SILENCE_DURATION_MS = 1800;
 const MIN_SPEECH_DURATION_MS = 600;
+const APPROVAL_PROMPT_COOLDOWN_MS = 4000;
 
 let speechStartTime = 0;
 
@@ -1227,7 +1313,7 @@ function getMicVolume() {
 }
 
 function beginSpeechCapture() {
-  if (mediaRecorder || appState !== 'listening') return;
+  if (mediaRecorder || (!approvalVoiceMode && appState !== 'listening')) return;
 
   audioChunks = [];
 
@@ -1290,19 +1376,24 @@ async function finishSpeechCapture() {
   const sttResult = await window.nyra.transcribe(arrayBuffer);
 
   if (!sttResult.ok || !sttResult.text) {
-    console.warn('[STT] No transcript — playing fallback message');
+    console.warn('[STT] No transcript received');
 
     audioChunks = [];
     setState('listening');
 
+    if (approvalVoiceMode) {
+      return;
+    }
+
     const cantHearLine =
-      'Aku tidak dapat mendengar sesuatu, bisa tolong diulangi?';
+      '何も聞こえません。もう一度お願いできますか？';
+    const cantHearTranslation = 'Aku tidak mendengar sesuatu. Bisa diulang?';
 
     try {
       await playTTSAndLipsync(
         cantHearLine,
         'worried',
-        () => addMessage('assistant', cantHearLine),
+        () => addMessage('assistant', cantHearLine, cantHearTranslation),
       );
     } catch (err) {
       console.error('[Pipeline] Fallback TTS failed:', err);
@@ -1314,6 +1405,37 @@ async function finishSpeechCapture() {
   console.log('[STT] Transcript:', sttResult.text);
 
   setState('listening');
+
+  if (approvalVoiceMode) {
+    const text = sttResult.text.trim();
+    const approve = /(^|\b)(ya|iya|yes|yep|oke|ok|silakan|izinkan|approve|allowed|jalankan|lanjutkan|setuju)(\b|$)/i.test(text);
+    const cancel = /(^|\b)(batal|batalkan|cancel|stop|berhenti)(\b|$)/i.test(text);
+    const decline = /(^|\b)(tidak|nggak|ga|gak|no|nope|tolak|jangan|decline|reject)(\b|$)/i.test(text);
+
+    if (cancel) {
+      addMessage('user', text);
+      await resolveClaudePermission('CANCEL');
+    } else if (approve && !decline) {
+      addMessage('user', text);
+      await resolveClaudePermission('APPROVE');
+    } else if (decline) {
+      addMessage('user', text);
+      await resolveClaudePermission('DECLINE');
+    } else {
+      const now = performance.now();
+
+      if (now - approvalVoicePromptedAt >= APPROVAL_PROMPT_COOLDOWN_MS) {
+        approvalVoicePromptedAt = now;
+        addMessage(
+          'assistant',
+          '答えがはっきりしないよ。「はい」「いいえ」「キャンセル」のどれかで答えてね。',
+          'Jawabannya tidak jelas. Bilang ya, tidak, atau batalkan.',
+        );
+      }
+    }
+    return;
+  }
+
   await handleUserInput(sttResult.text);
 }
 
@@ -1321,7 +1443,7 @@ function monitorVoiceActivity() {
   if (!autoListeningEnabled || !micAnalyser) return;
 
   const volume = getMicVolume();
-  const canListen = appState === 'listening';
+  const canListen = approvalVoiceMode || appState === 'listening';
 
   if (canListen && volume >= VAD_THRESHOLD) {
     if (!speechStarted) {
@@ -1606,7 +1728,276 @@ window.addEventListener('blur', () => {
   dragging = false;
 });
 
-// ─── Animation loop ───────────────────────────────────────────────────────────
+// ─── Claude Agent Chat Integration ─────────────────────────────────────────
+
+let claudeProjectId = null;
+let claudeSessionId = null;
+let claudeCurrentTaskId = null;
+let claudePermissionRequestId = null;
+let claudeExternalActive = false;
+let claudeExternalSessionId = null;
+let claudeExternalProjectId = null;
+let claudeExternalBoundSessionId = null;
+
+try {
+  claudeProjectId = localStorage.getItem('nyra_claude_project_id') || null;
+} catch {}
+
+async function ensureClaudeChatSession() {
+  if (
+    claudeExternalActive &&
+    claudeExternalSessionId &&
+    claudeExternalProjectId === claudeProjectId &&
+    claudeExternalBoundSessionId === claudeExternalSessionId &&
+    claudeSessionId
+  ) {
+    return claudeSessionId;
+  }
+
+  if (claudeExternalActive && claudeExternalSessionId && claudeExternalProjectId === claudeProjectId) {
+    const created = await window.nyra.createAgentSession({
+      projectId: claudeProjectId,
+      resumeClaudeSessionId: claudeExternalSessionId,
+    });
+    if (!created.ok) throw new Error(created.error);
+    claudeSessionId = created.session.id;
+    claudeExternalBoundSessionId = claudeExternalSessionId;
+    return claudeSessionId;
+  }
+
+  const sessions = await window.nyra.listAgentSessions(claudeProjectId);
+  if (sessions.ok && sessions.sessions?.length) {
+    claudeSessionId = sessions.sessions[0].id;
+  } else {
+    const claudeSessions = await window.nyra.listClaudeSessions(claudeProjectId);
+    const resumeId = claudeSessions.ok
+      ? claudeSessions.sessions.find((session) => !session.archived)?.sessionId || null
+      : null;
+    const created = await window.nyra.createAgentSession({
+      projectId: claudeProjectId,
+      resumeClaudeSessionId: resumeId,
+    });
+    if (!created.ok) throw new Error(created.error);
+    claudeSessionId = created.session.id;
+  }
+  return claudeSessionId;
+}
+
+async function chooseClaudeWorkspace() {
+  const chosen = await window.nyra.chooseAgentWorkspace();
+  if (!chosen.ok) return;
+  const name = chosen.path.split(/[\\/]/).filter(Boolean).pop() || 'Project';
+  const added = await window.nyra.addAgentProject({ name, workspacePath: chosen.path });
+  if (!added.ok) {
+    addMessage('assistant', 'ワークスペースを追加できなかったよ。', `Workspace gagal ditambahkan: ${added.error}`);
+    return;
+  }
+  claudeProjectId = added.project.id;
+  claudeSessionId = null;
+  claudeCurrentTaskId = null;
+  try { localStorage.setItem('nyra_claude_project_id', claudeProjectId); } catch {}
+  await ensureClaudeChatSession();
+  addMessage('assistant', 'ワークスペースを切り替えたよ。', `Workspace aktif: ${chosen.path}`);
+}
+
+async function runClaudeFromChat(prompt = '') {
+  try {
+    await ensureClaudeChatSession();
+    setThinkingStep('❋ Working Coginit');
+    setState('❋ Thinking Claude Code');
+    showProgress('');
+    const result = await window.nyra.startAgentTask({
+      projectId: claudeProjectId,
+      sessionId: claudeSessionId,
+      prompt,
+    });
+    if (!result.ok) {
+      hideProgress();
+      setThinkingStep(null);
+      setState('listening');
+      addMessage('assistant', `Claude gagal dimulai: ${result.error}`);
+      return;
+    }
+    claudeCurrentTaskId = result.task.id;
+  } catch (err) {
+    hideProgress();
+    setThinkingStep(null);
+    setState('listening');
+    addMessage('assistant', 'エラーが発生したよ。', err.message);
+  }
+}
+
+async function cancelClaudeFromChat() {
+  if (!claudeCurrentTaskId) {
+    addMessage(
+      'assistant',
+      '実行中のClaudeタスクはないよ。',
+      'Tidak ada task Claude yang sedang berjalan.',
+    );
+    return;
+  }
+  await window.nyra.cancelAgentTask(claudeCurrentTaskId);
+}
+
+async function resolveClaudePermission(decision) {
+  if (decision === 'CANCEL') {
+    deactivateClaudeApprovalVoice();
+    hideInlineApproval();
+    await cancelClaudeFromChat();
+    return;
+  }
+  if (!claudePermissionRequestId) return;
+  const result = await window.nyra.resolveAgentPermission({
+    requestId: claudePermissionRequestId,
+    decision,
+  });
+  if (result.ok) {
+    hideInlineApproval();
+    deactivateClaudeApprovalVoice();
+  }
+}
+
+async function activateClaudeApprovalVoice() {
+  approvalVoicePromptedAt = 0;
+  approvalMicWasDisabled = !autoListeningEnabled;
+  if (approvalMicWasDisabled) {
+    autoListeningEnabled = true;
+    await startAlwaysListening();
+  }
+  approvalVoiceMode = true;
+  setState('listening');
+  btnMic.classList.add('recording');
+  btnMic.title = 'Menunggu jawaban: ya, tidak, atau batalkan';
+  if (approvalVoiceTimer) clearTimeout(approvalVoiceTimer);
+  approvalVoiceTimer = setTimeout(() => {
+    if (approvalVoiceMode) resolveClaudePermission('DECLINE');
+  }, 55000);
+}
+
+function deactivateClaudeApprovalVoice() {
+  approvalVoiceMode = false;
+  if (approvalVoiceTimer) {
+    clearTimeout(approvalVoiceTimer);
+    approvalVoiceTimer = null;
+  }
+  if (approvalMicWasDisabled && autoListeningEnabled) {
+    stopAlwaysListening();
+  } else {
+    btnMic.classList.remove('recording');
+    btnMic.title = autoListeningEnabled ? 'Mendengarkan otomatis' : 'Aktifkan mendengar otomatis';
+  }
+  approvalMicWasDisabled = false;
+}
+
+async function speakAgentNotice(text) {
+  try { await playTTSAndLipsync(text, 'neutral'); } catch (err) {
+    console.warn('[Agent voice]', err.message);
+  }
+}
+
+window.nyra.onAgentEvent((event) => {
+  if (event.data?.external && claudeProjectId && event.data.projectId !== claudeProjectId) return;
+  if (!event.data?.external && event.sessionId && claudeSessionId && event.sessionId !== claudeSessionId) return;
+
+  switch (event.type) {
+    case 'claude_external:running':
+      claudeExternalActive = true;
+      claudeExternalProjectId = event.data.projectId;
+      claudeExternalSessionId = event.sessionId;
+      if (claudeExternalProjectId === claudeProjectId) {
+        claudeSessionId = null;
+        claudeExternalBoundSessionId = null;
+        ensureClaudeChatSession().catch((err) => console.warn('[Claude resume]', err.message));
+      }
+      break;
+    case 'claude_external:started':
+      setThinkingStep('❋ Claude Code still Work');
+      setState('thinking');
+      showProgress('❋ Thinking Claude Code');
+      break;
+    case 'claude_external:thinking':
+      showProgress(`❋ Thinking: ${(event.data.thinking || '').replace(/\s+/g, ' ').slice(0, 180)}`);
+      break;
+    case 'claude_external:user':
+      addMessage('user', event.data.text || '');
+      break;
+    case 'claude_external:message':
+      hideProgress();
+      if (event.data.text) addMessage('assistant', event.data.text);
+      break;
+    case 'claude_external:tool_start': {
+      const input = event.data.input || {};
+      const operation = input.command || input.file_path || input.path || input.query || input.pattern || event.data.toolName;
+      showProgress(`Tool ${event.data.toolName}: ${String(operation).slice(0, 180)}`);
+      break;
+    }
+    case 'claude_external:tool_result':
+      showProgress(event.data.isError ? 'Tool Claude CLI gagal…' : 'Tool Claude CLI selesai…');
+      break;
+    case 'claude_external:completed':
+      if (event.data.projectId === claudeExternalProjectId) {
+        claudeExternalActive = false;
+        claudeExternalSessionId = null;
+        claudeExternalProjectId = null;
+        claudeExternalBoundSessionId = null;
+      }
+      hideProgress();
+      setThinkingStep(null);
+      setState('listening');
+      addMessage('assistant', 'このセッションのClaude CLIは終了したよ。', 'Claude CLI sudah selesai untuk session ini');
+      break;
+    case 'agent:message':
+      hideProgress();
+      if (event.data.text) addMessage('assistant', event.data.text);
+      break;
+    case 'agent:tool_start':
+      showProgress(`Claude memakai tool: ${event.data.toolName}`);
+      break;
+    case 'agent:permission_request':
+      claudePermissionRequestId = event.data.requestId;
+      showInlineApproval({
+        toolName: event.data.toolName,
+        operation: event.data.operation || event.data.targetPath || event.data.description,
+        targetPath: event.data.targetPath,
+        decisionReason: event.data.decisionReason,
+        risk: event.data.risk,
+      });
+      activateClaudeApprovalVoice();
+      speakAgentNotice('アクセスが必要だよ');
+      break;
+    case 'agent:permission_resolved':
+      deactivateClaudeApprovalVoice();
+      hideInlineApproval();
+      claudePermissionRequestId = null;
+      break;
+    case 'agent:completed':
+      hideProgress();
+      setThinkingStep(null);
+      setState('listening');
+      claudeCurrentTaskId = null;
+      addMessage('assistant', '完了したよ。', 'DONE');
+      speakAgentNotice('作業が終わったよ');
+      break;
+    case 'agent:failed':
+      hideProgress();
+      setThinkingStep(null);
+      setState('listening');
+      claudeCurrentTaskId = null;
+      addMessage('assistant', '失敗したよ。', 'FAILED');
+      break;
+    case 'agent:cancelled':
+      deactivateClaudeApprovalVoice();
+      hideInlineApproval();
+      setThinkingStep(null);
+      setState('listening');
+      claudeCurrentTaskId = null;
+      break;
+  }
+});
+
+ensureClaudeChatSession().catch((err) => console.warn('[Claude workspace]', err.message));
+
+// ─── Animation loop ──────────────────────────────────────────────────────────
 
 const clock = new THREE.Clock();
 let restPoseApplied = false;
@@ -1624,43 +2015,25 @@ function animate() {
       restPoseApplied = true;
     }
 
-    // Kedipan telinga kucing — selalu aktif di semua state
-    // (idle, listening, thinking, maupun speaking).
     updateEarTwitch(elapsed);
 
-    // Breathing
     const breathe = Math.sin(elapsed * 1.6) * 0.012;
 
     if (boneSpine) boneSpine.rotation.x = breathe * 0.6;
     if (boneChest) boneChest.rotation.x = breathe;
     if (boneUpperChest) boneUpperChest.rotation.x = breathe * 0.8;
 
-    // Body sway
     const speaking = appState === 'speaking';
-
     const swayAmplitude = speaking ? 0.027 : 0.018;
-
-    const sway =
-      Math.sin(elapsed * (speaking ? 1.35 : 1.05)) *
-      swayAmplitude;
+    const sway = Math.sin(elapsed * (speaking ? 1.35 : 1.05)) * swayAmplitude;
 
     if (boneHips) {
-      boneHips.rotation.z = THREE.MathUtils.lerp(
-        boneHips.rotation.z,
-        sway,
-        0.08,
-      );
+      boneHips.rotation.z = THREE.MathUtils.lerp(boneHips.rotation.z, sway, 0.08);
     }
-
     if (boneSpine) {
-      boneSpine.rotation.z = THREE.MathUtils.lerp(
-        boneSpine.rotation.z,
-        sway * 0.5,
-        0.08,
-      );
+      boneSpine.rotation.z = THREE.MathUtils.lerp(boneSpine.rotation.z, sway * 0.5, 0.08);
     }
 
-    // Natural head movement
     const emotionHeadMod =
       activeEmotion === 'happy' || activeEmotion === 'playful'
         ? 1.15
@@ -1669,130 +2042,59 @@ function animate() {
           : 1.0;
 
     const headY = (
-      Math.sin(elapsed * (speaking ? 1.1 : 0.7) + 1.2) *
-        (speaking ? 0.075 : 0.06) +
-      Math.sin(elapsed * (speaking ? 2.0 : 1.4) + 0.3) *
-        (speaking ? 0.035 : 0.025)
+      Math.sin(elapsed * (speaking ? 1.1 : 0.7) + 1.2) * (speaking ? 0.075 : 0.06) +
+      Math.sin(elapsed * (speaking ? 2.0 : 1.4) + 0.3) * (speaking ? 0.035 : 0.025)
     ) * emotionHeadMod;
 
     const headX = (
-      Math.sin(elapsed * (speaking ? 1.0 : 0.55) + 2.1) *
-        (speaking ? 0.065 : 0.04) +
+      Math.sin(elapsed * (speaking ? 1.0 : 0.55) + 2.1) * (speaking ? 0.065 : 0.04) +
       breathe * 0.4
     ) * emotionHeadMod;
 
     const headZ =
       Math.sin(elapsed * (speaking ? 0.85 : 0.5) + 0.8) *
-      (speaking ? 0.025 : 0.015) *
-      emotionHeadMod;
+      (speaking ? 0.025 : 0.015) * emotionHeadMod;
 
     const action = updateHeadAction();
-    const actionX = action.x;
-    const actionY = action.y;
-
-    const reactionTarget =
-      STATE_REACTIONS[appState] || STATE_REACTIONS.idle;
-
+    const reactionTarget = STATE_REACTIONS[appState] || STATE_REACTIONS.idle;
     const reactEase = Math.min(1, 4.0 * delta);
 
-    stateReaction.lean = THREE.MathUtils.lerp(
-      stateReaction.lean,
-      reactionTarget.lean,
-      reactEase,
-    );
+    stateReaction.lean = THREE.MathUtils.lerp(stateReaction.lean, reactionTarget.lean, reactEase);
+    stateReaction.headTiltZ = THREE.MathUtils.lerp(stateReaction.headTiltZ, reactionTarget.headTiltZ, reactEase);
+    stateReaction.headUp = THREE.MathUtils.lerp(stateReaction.headUp, reactionTarget.headUp, reactEase);
 
-    stateReaction.headTiltZ = THREE.MathUtils.lerp(
-      stateReaction.headTiltZ,
-      reactionTarget.headTiltZ,
-      reactEase,
-    );
-
-    stateReaction.headUp = THREE.MathUtils.lerp(
-      stateReaction.headUp,
-      reactionTarget.headUp,
-      reactEase,
-    );
-
-    // Listening lean overlay
     const leanPulse = Math.sin(elapsed * 0.9) * 0.008;
 
-    if (boneUpperChest) {
-      boneUpperChest.rotation.x += stateReaction.lean + leanPulse;
-    }
+    if (boneUpperChest) boneUpperChest.rotation.x += stateReaction.lean + leanPulse;
+    if (boneChest) boneChest.rotation.x += (stateReaction.lean + leanPulse) * 0.5;
 
-    if (boneChest) {
-      boneChest.rotation.x +=
-        (stateReaction.lean + leanPulse) * 0.5;
-    }
-
-    // Eye tracking
     updateGaze(elapsed, delta);
 
     if (boneHead) {
-      boneHead.rotation.y = THREE.MathUtils.lerp(
-        boneHead.rotation.y,
-        headY + actionY,
-        0.14,
-      );
-
-      boneHead.rotation.x = THREE.MathUtils.lerp(
-        boneHead.rotation.x,
-        headX + actionX + stateReaction.headUp,
-        0.14,
-      );
-
-      boneHead.rotation.z = THREE.MathUtils.lerp(
-        boneHead.rotation.z,
-        headZ + stateReaction.headTiltZ,
-        0.08,
-      );
+      boneHead.rotation.y = THREE.MathUtils.lerp(boneHead.rotation.y, headY + action.y, 0.14);
+      boneHead.rotation.x = THREE.MathUtils.lerp(boneHead.rotation.x, headX + action.x + stateReaction.headUp, 0.14);
+      boneHead.rotation.z = THREE.MathUtils.lerp(boneHead.rotation.z, headZ + stateReaction.headTiltZ, 0.08);
     }
 
     if (boneNeck) {
-      boneNeck.rotation.y = THREE.MathUtils.lerp(
-        boneNeck.rotation.y,
-        (headY + actionY) * 0.4,
-        0.08,
-      );
-
-      boneNeck.rotation.x = THREE.MathUtils.lerp(
-        boneNeck.rotation.x,
-        (headX + actionX + stateReaction.headUp) * 0.3,
-        0.08,
-      );
-
-      boneNeck.rotation.z = THREE.MathUtils.lerp(
-        boneNeck.rotation.z,
-        stateReaction.headTiltZ * 0.6,
-        0.08,
-      );
+      boneNeck.rotation.y = THREE.MathUtils.lerp(boneNeck.rotation.y, (headY + action.y) * 0.4, 0.08);
+      boneNeck.rotation.x = THREE.MathUtils.lerp(boneNeck.rotation.x, (headX + action.x + stateReaction.headUp) * 0.3, 0.08);
+      boneNeck.rotation.z = THREE.MathUtils.lerp(boneNeck.rotation.z, stateReaction.headTiltZ * 0.6, 0.08);
     }
 
-    // Gesture animation
     applyGesturePose(currentGesture, 0.08);
-
-    // Emotion expressions
     updateEmotions(delta);
 
-    // Lipsync
     if (vrm.expressionManager) {
       if (lipsyncActive) {
-        const mouthCycle =
-          Math.sin(elapsed * 12) * 0.15 + 0.85;
-
-        vrm.expressionManager.setValue(
-          'aa',
-          lipsyncVolume * 0.9 * mouthCycle,
-        );
+        const mouthCycle = Math.sin(elapsed * 12) * 0.15 + 0.85;
+        vrm.expressionManager.setValue('aa', lipsyncVolume * 0.9 * mouthCycle);
       } else {
-        const cur =
-          vrm.expressionManager.getValue('aa') ?? 0;
-
+        const cur = vrm.expressionManager.getValue('aa') ?? 0;
         vrm.expressionManager.setValue('aa', cur * 0.75);
       }
     }
 
-    // Update VRM internals
     vrm.update(delta);
   }
 
@@ -1800,3 +2102,47 @@ function animate() {
 }
 
 animate();
+/* ── Legacy duplicated Claude tail removed during workspace fix ──
+const PROJECTS_POLL_INTERVAL = 5000;
+
+let projectsResult = { projects: [] };
+
+async function pollClaudeProjects() {
+  if (!claudeProjectId) return;
+
+  const result = await window.nyra.listAgentProjects();
+
+  if (result.ok) {
+    projectsResult = result;
+  } else {
+    console.error('[Pipeline] Failed to list projects:', result.error);
+  }
+}
+
+setInterval(pollClaudeProjects, PROJECTS_POLL_INTERVAL);
+
+(async () => {
+  await pollClaudeProjects();
+
+  if (!claudeProjectId) {
+    claudeProjectId = projectsResult.projects[0]?.id || null;
+  } else {
+    const persistedExists = claudeProjectId && projectsResult.projects.some((project) => project.id === claudeProjectId);
+    claudeProjectId = persistedExists ? claudeProjectId : projectsResult.projects[0].id;
+  }
+  const sessionsResult = await window.nyra.listAgentSessions(claudeProjectId);
+
+  if (sessionsResult.ok) {
+    const activeSession = sessionsResult.sessions.find((s) => s.state === 'active');
+
+    if (activeSession) {
+      claudeSessionId = activeSession.id;
+      console.log('[Pipeline] Resumed active session:', claudeSessionId);
+    } else {
+      console.log('[Pipeline] No active session found, ready to start a new one');
+    }
+  } else {
+    console.error('[Pipeline] Failed to list sessions:', sessionsResult.error);
+  }
+})();
+*/

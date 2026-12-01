@@ -15,4 +15,21 @@ contextBridge.exposeInMainWorld('nyra', {
   openApp: (appName) => ipcRenderer.invoke('open-app', appName),
 
   readScreen: (prompt) => ipcRenderer.invoke('read-screen', prompt),
+
+  chooseAgentWorkspace: () => ipcRenderer.invoke('agent:choose-workspace'),
+  listAgentProjects: () => ipcRenderer.invoke('agent:list-projects'),
+  addAgentProject: (payload) => ipcRenderer.invoke('agent:add-project', payload),
+  deleteAgentProject: (projectId) => ipcRenderer.invoke('agent:delete-project', projectId),
+  listAgentSessions: (projectId) => ipcRenderer.invoke('agent:list-sessions', projectId),
+  listClaudeSessions: (projectId) => ipcRenderer.invoke('agent:list-claude-sessions', projectId),
+  createAgentSession: (payload) => ipcRenderer.invoke('agent:create-session', payload),
+  startAgentTask: (payload) => ipcRenderer.invoke('agent:start-task', payload),
+  cancelAgentTask: (taskId) => ipcRenderer.invoke('agent:cancel-task', taskId),
+  resolveAgentPermission: (payload) => ipcRenderer.invoke('agent:resolve-permission', payload),
+  listAgentTasks: (sessionId) => ipcRenderer.invoke('agent:list-tasks', sessionId),
+  onAgentEvent: (listener) => {
+    const handler = (_event, agentEvent) => listener(agentEvent);
+    ipcRenderer.on('agent:event', handler);
+    return () => ipcRenderer.removeListener('agent:event', handler);
+  },
 });

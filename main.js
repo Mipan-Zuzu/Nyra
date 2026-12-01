@@ -9,6 +9,7 @@ const {
   screen,
   session,
   desktopCapturer,
+  dialog,
 } = require("electron");
 const path = require("path");
 const fetch = require("node-fetch");
@@ -376,7 +377,7 @@ ipcMain.handle("llm-chat", async (_event, messages, effort) => {
 
     // Reasoning ate the whole token budget → empty content. Retry once with
     // a doubled budget so the model still has room for the actual reply.
-    // (Retry yang gagal diabaikan — jatuh ke fallback di bawah.)
+    // (Retry yang gagal diabaikan — jat fall ke fallback di bawah.)
     if (!llmAnswer.data || !llmAnswer.answer) {
       const finishReason = llmAnswer.data?.choices?.[0]?.finish_reason;
       console.warn(
@@ -506,7 +507,7 @@ async function analyzeScreenWithGemini(apiKey, image, userPrompt) {
               "ATURAN OUTPUT (WAJIB, ikuti persis tanpa penjelasan tambahan):\n" +
               "1. Jawab dalam Bahasa Jepang (日本語) yang natural untuk diucapkan, maksimal 3 kalimat, tanpa markdown.\n" +
               "2. Setelah jawaban Jepang, buat baris baru, lalu tulis penanda persis: |||IL|||\n" +
-              "3. Setelah penanda, tulis terjemahan jawabanmu dalam Bahasa Indonesia.\n" +
+              "3. Setelah penanda, tulis terjemahan jawabanmu dalam Bahasa Indonesia。\n" +
               "Format akhir:\n" +
               "<jawaban bahasa jepang>\n|||IL|||\n<terjemahan bahasa indonesia>",
           },
@@ -674,4 +675,143 @@ ipcMain.handle("tts-synthesize", async (_event, text) => {
     console.error("[VOICEVOX]", message);
     return { ok: false, error: message };
   }
+});
+
+// ─── Claude Code Agent Gateway ─────────────────────────────────────────────
+
+const { AgentStore } = require("./src/agentStore");
+const { AgentGateway } = require("./src/agentGateway");
+const { ExternalClaudeMonitor } = require("./src/externalClaudeMonitor");
+
+const agentStore = new AgentStore(path.join(app.getPath("userData"), "nyra-agent.sqlite"));
+const agentGateway = new AgentGateway(agentStore, (event) => {
+  if (win && !win.isDestroyed()) {
+    win.webContents.send("agent:event", event);
+  }
+});
+
+const externalClaudeMonitor = new ExternalClaudeMonitor({
+  store: agentStore,
+  emitEvent: (event) => {
+    if (win && !win.isDestroyed()) {
+      win.webContents.send("agent:event", event);
+    }
+  },
+});
+externalClaudeMonitor.start();
+
+ipcMain.handle("agent:choose-workspace", async () => {
+  const result = await dialog.showOpenDialog({
+    title: "Pilih project workspace",
+    properties: ["openDirectory"],
+  });
+  if (result.canceled || !result.filePaths.length) {
+    return { ok: false, error: "cancelled" };
+  }
+  return { ok: true, path: result.filePaths[0] };
+});
+
+ipcMain.handle("agent:list-projects", async () => {
+  return { ok: true, projects: agentGateway.listProjects() };
+});
+
+ipcMain.handle("agent:add-project", async (_event, payload) => {
+  try {
+    if (!payload || typeof payload !== "object") throw new Error("invalid_payload");
+    const name = typeof payload.name === "string" ? payload.name.trim().slice(0, 100) : "";
+    const project = agentGateway.registerProject(name, payload.workspacePath);
+    return { ok: true, project };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+});
+
+ipcMain.handle("agent:delete-project", async (_event, projectId) => {
+  try {
+    if (typeof projectId !== "string") throw new Error("invalid_project_id");
+    agentGateway.deleteProject(projectId);
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+});
+
+ipcMain.handle("agent:list-sessions", async (_event, projectId) => {
+  try {
+    return { ok: true, sessions: agentGateway.listSessions(projectId) };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+});
+
+ipcMain.handle("agent:list-claude-sessions", async (_event, projectId) => {
+  try {
+    if (typeof projectId !== "string") throw new Error("invalid_project_id");
+    const sessions = await agentGateway.listClaudeSessions(projectId);
+    return { ok: true, sessions, authMode: "claude-cli" };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+});
+
+ipcMain.handle("agent:create-session", async (_event, payload) => {
+  try {
+    if (!payload || typeof payload !== "object") throw new Error("invalid_payload");
+    const session = agentGateway.createSession(payload.projectId, payload.resumeClaudeSessionId || null);
+    return { ok: true, session };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+});
+
+ipcMain.handle("agent:start-task", async (_event, payload) => {
+  try {
+    if (!payload || typeof payload !== "object") throw new Error("invalid_payload");
+    if (typeof payload.prompt !== "string") throw new Error("invalid_prompt");
+    const task = await agentGateway.startTask({
+      projectId: payload.projectId,
+      sessionId: payload.sessionId,
+      prompt: payload.prompt,
+    });
+    return { ok: true, task };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+});
+
+ipcMain.handle("agent:cancel-task", async (_event, taskId) => {
+  try {
+    return agentGateway.cancelTask(taskId);
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+});
+
+ipcMain.handle("agent:resolve-permission", async (_event, payload) => {
+  try {
+    if (!payload || typeof payload !== "object") throw new Error("invalid_payload");
+    if (!["APPROVE", "DECLINE"].includes(payload.decision)) {
+      throw new Error("invalid_decision");
+    }
+    return agentGateway.resolvePermission(payload.requestId, payload.decision, payload.reason || "");
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+});
+
+ipcMain.handle("agent:list-tasks", async (_event, sessionId) => {
+  try {
+    return { ok: true, tasks: agentGateway.listTasks(sessionId) };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+});
+
+app.on("before-quit", () => {
+  try {
+    externalClaudeMonitor.stop();
+  } catch {}
+  try {
+    agentStore.close();
+  } catch {}
 });

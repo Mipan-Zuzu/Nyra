@@ -12,7 +12,7 @@ html, body {
   overflow: hidden;
   background: transparent;
   font-family: 'Segoe UI', sans-serif;
-  font-size: 14px;
+  font-size: 32px;
   color: #f0f0f0;
   user-select: none;
 }
@@ -32,14 +32,14 @@ html, body {
   -webkit-app-region: drag;
   background: transparent;
   z-index: 10;
-  border: #d9b8ff;
+  border: #ffff;
 }
 
 #app-title {
-  font-size: 13px;
+  font-size: 15px;
   font-weight: 600;
   letter-spacing: 0.05em;
-  color: #d9b8ff;
+  color: #ffff;
 }
 
 #window-controls {
@@ -129,7 +129,7 @@ html, body {
   padding: 6px 10px;
   border-radius: 10px;
   line-height: 1.45;
-  font-size: 13px;
+  font-size: 18px;
   word-break: break-word;
 }
 
@@ -156,7 +156,7 @@ html, body {
   margin-top: 4px;
   padding-top: 4px;
   border-top: 1px solid rgba(200, 170, 255, 0.25);
-  font-size: 11px;
+  font-size: 18px;
   line-height: 1.35;
   color: #d9c8ff;
   opacity: 0.9;
@@ -165,9 +165,8 @@ html, body {
 /* Live progress bubble (right-aligned) shown while Nyra is working */
 .msg.progress {
   align-self: flex-end;
-  background: rgba(160, 110, 255, 0.14);
   color: #cbb4ff;
-  font-size: 11px;
+  font-size: 15px;
   border-radius: 10px;
   border-bottom-right-radius: 3px;
   animation: progress-pulse 1.4s ease-in-out infinite;
@@ -319,4 +318,108 @@ html, body {
 @keyframes pulse {
   0%, 100% { box-shadow: 0 0 0 0 rgba(220, 50, 80, 0.6); }
   50%       { box-shadow: 0 0 0 7px rgba(220, 50, 80, 0); }
+}
+
+/* ── Claude Agent Control ───────────────────────────────────────────────── */
+
+#btn-agent-toggle { position:absolute; top:36px; right:10px; z-index:30; height:24px; padding:0 8px; border:1px solid rgba(180,120,255,.45); border-radius:12px; background:rgba(30,15,55,.72); color:#d9c8ff; font-size:10px; cursor:pointer; }
+#agent-panel { position:absolute; z-index:25; top:68px; right:10px; width:300px; height:310px; display:flex; flex-direction:column; gap:6px; padding:10px; border:1px solid rgba(180,120,255,.35); border-radius:14px; background:rgba(18,10,35,.92); backdrop-filter:blur(12px); }
+#agent-panel.hidden, .agent-approval.hidden { display:none; }
+.agent-header, .agent-row, .agent-actions, .agent-history-head { display:flex; align-items:center; justify-content:space-between; gap:6px; }
+.agent-header strong { color:#f1eaff; }
+.status { padding:2px 7px; border-radius:8px; font-size:10px; background:rgba(160,110,255,.18); }
+.status.RUNNING { color:#b9ffce; } .status.WAITING_APPROVAL { color:#ffe7a6; } .status.COMPLETED { color:#9fffc2; } .status.FAILED { color:#ff9db1; } .status.CANCELLED { color:#c6b9d8; }
+#agent-project { flex:1; height:28px; border:1px solid rgba(160,100,255,.35); border-radius:8px; background:rgba(30,15,55,.9); color:#eee4ff; font-size:11px; }
+#agent-claude-session { width:100%; height:28px; border:1px solid rgba(160,100,255,.35); border-radius:8px; background:rgba(30,15,55,.9); color:#eee4ff; font-size:10px; }
+#btn-agent-workspace, #btn-agent-new-session { border:1px solid rgba(160,100,255,.35); border-radius:8px; background:transparent; color:#d9c8ff; cursor:pointer; }
+#btn-agent-workspace { width:28px; height:28px; }
+.agent-workspace { font-size:9px; color:#aa9cbf; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+#agent-prompt { height:54px; resize:none; border:1px solid rgba(160,100,255,.35); border-radius:8px; color:#f0e8ff; padding:7px; font-family:inherit; font-size:14px; outline:none; }
+.agent-actions button, .approval-actions button { flex:1; height:27px; border:1px solid rgba(180,120,255,.45); border-radius:8px; background:rgba(160,100,255,.16); color:#eee4ff; font-size:10px; cursor:pointer; }
+.agent-actions button:disabled { opacity:.45; cursor:default; }
+.agent-output, .agent-history { overflow-y:auto; border:1px solid rgba(160,100,255,.16); border-radius:8px; background:rgba(10,6,20,.38); }
+.agent-output { height:62px; padding:6px; font-size:10px; color:#d7cbeb; }
+.agent-history-head { font-size:10px; color:#bdb0d2; }
+.agent-history { height:52px; padding:4px; }
+.agent-history-item { padding:3px; border-bottom:1px solid rgba(160,100,255,.12); font-size:9px; }
+.agent-approval { display: none !important; }
+.msg.approval-request {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  right: auto;
+  bottom: auto;
+  transform: translate(-50%, -50%);
+  z-index: 100;
+  align-self: auto;
+  width: calc(100% - 40px);
+  max-width: 360px;
+  margin: 0;
+  padding: 10px;
+  border: 1px solid #fff;
+  background: #fff;
+  color: #111;
+  border-radius: 8px;
+  font-size: 13px;
+  line-height: 1.4;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+  user-select: text;
+}
+.approval-request-title {
+  margin-bottom: 5px;
+  color: #111;
+  font-size: 15px;
+  font-weight: 700;
+}
+.approval-request-tool {
+  color: #111;
+  font-size: 14px;
+  font-weight: 700;
+}
+.approval-request-operation {
+  max-height: 72px;
+  overflow: auto;
+  margin: 6px 0;
+  padding: 6px 8px;
+  border: 1px solid #111;
+  border-radius: 6px;
+  background: #fff;
+  color: #111;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: inherit;
+  font-size: 12px;
+}
+.approval-request-risk {
+  color: #111;
+  font-size: 12px;
+}
+.approval-request-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 8px;
+}
+.approval-request-actions button {
+  flex: 1;
+  min-height: 30px;
+  border: 1px solid #111;
+  border-radius: 6px;
+  background: #fff;
+  color: #111;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.approval-request-actions button.approve {
+  border-color: #111;
+  background: #111;
+  color: #fff;
+}
+.approval-request-actions button:hover {
+  background: #111;
+  color: #fff;
+}
+.approval-request-actions button.approve:hover {
+  background: #fff;
+  color: #111;
 }
