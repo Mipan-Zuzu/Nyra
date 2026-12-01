@@ -4,6 +4,7 @@
 import * as THREE from 'three';
 import { GLTFLoader } from '../node_modules/three/examples/jsm/loaders/GLTFLoader.js';
 import { VRMLoaderPlugin, VRMUtils, VRMHumanBoneName } from '@pixiv/three-vrm';
+import { marked } from '../node_modules/marked/lib/marked.esm.js';
 
 // ─── Scene setup ─────────────────────────────────────────────────────────────
 
@@ -753,7 +754,26 @@ function addMessage(role, text, translation = null) {
 
   const mainLine = document.createElement('div');
   mainLine.className = 'msg-main';
-  mainLine.textContent = mainText;
+
+  if (role === 'assistant') {
+    mainLine.classList.add('markdown');
+    const template = document.createElement('template');
+    template.innerHTML = marked.parse(mainText, { gfm: true, breaks: true });
+
+    // Sanitize rendered HTML before placing it in the Electron page.
+    template.content.querySelectorAll('script, style, iframe, object, embed').forEach((node) => node.remove());
+    template.content.querySelectorAll('*').forEach((node) => {
+      for (const attr of [...node.attributes]) {
+        if (/^on/i.test(attr.name)) node.removeAttribute(attr.name);
+        if ((attr.name === 'href' || attr.name === 'src') && /^\s*javascript:/i.test(attr.value)) {
+          node.removeAttribute(attr.name);
+        }
+      }
+    });
+    mainLine.appendChild(template.content);
+  } else {
+    mainLine.textContent = mainText;
+  }
 
   bubble.appendChild(mainLine);
 
@@ -1777,11 +1797,6 @@ let claudeExternalProjectId = null;
 let claudeExternalBoundSessionId = null;
 let claudeApprovalMode = 'MANUAL';
 
-try {
-  claudeProjectId = localStorage.getItem('nyra_claude_project_id') || null;
-  claudeApprovalMode = (localStorage.getItem('nyra_claude_approval_mode') || 'MANUAL').toUpperCase() === 'AUTO' ? 'AUTO' : 'MANUAL';
-} catch {}
-
 async function setClaudeApprovalMode(mode) {
   const normalized = String(mode).toUpperCase() === 'AUTO' ? 'AUTO' : 'MANUAL';
   const result = await window.nyra.setAgentApprovalMode(normalized);
@@ -1798,8 +1813,6 @@ async function initializeClaudeApprovalMode() {
     console.warn('[Claude approval mode]', err.message);
   }
 }
-
-initializeClaudeApprovalMode();
 
 async function ensureClaudeChatSession() {
   if (
@@ -1861,6 +1874,7 @@ async function chooseClaudeWorkspace() {
 async function runClaudeFromChat(prompt = '') {
   try {
     await ensureClaudeChatSession();
+    addMessage('assistant', 'これから作業を始めるね。', 'Saya akan mulai mengerjakannya.');
     setThinkingStep('❋ Working Coginit');
     setState('❋ Thinking Claude Code');
     showProgress('');
@@ -1909,11 +1923,35 @@ async function resolveClaudePermission(decision) {
     requestId: claudePermissionRequestId,
     decision,
   });
+  if (decision === 'APPROVE') {
+    addMessage('user', 'APPROVE');
+  } else if (decision === 'DECLINE') {
+    addMessage('user', 'DECLINE');
+  }
+
+  claudePermissionRequestId = null;
+
   if (result.ok) {
-    hideInlineApproval();
-    deactivateClaudeApprovalVoice();
+    addMessage('assistant', '処理を続行するね。', 'Melanjutkan proses.');
+    setThinkingStep('❋ Working Coginit');
+    setState('❋ Thinking Claude Code');
+    showProgress('');
+
+    await runClaudeFromChat();
+  } else {
+    addMessage('assistant', 'エラーが発生したよ。', result.error);
   }
 }
+
+// ─── Preload handler: auto-listen toggle ─────────────────────────────────────
+
+window.addEventListener('message', (e) => {
+  if (e.data?.type === 'nyra:preloadReady') {
+    if (autoListeningEnabled !== false) {
+      startAlwaysListening();
+    }
+  }
+});
 
 async function activateClaudeApprovalVoice() {
   approvalVoicePromptedAt = 0;
@@ -1969,6 +2007,7 @@ window.nyra.onAgentEvent((event) => {
       }
       break;
     case 'claude_external:started':
+      addMessage('assistant', 'これから作業を始めるね。', 'Saya akan mulai mengerjakannya.');
       setThinkingStep('❋ Claude Code still Work');
       setState('thinking');
       showProgress('❋ Thinking Claude Code');
@@ -2054,6 +2093,7 @@ window.nyra.onAgentEvent((event) => {
   }
 });
 
+initializeClaudeApprovalMode();
 ensureClaudeChatSession().catch((err) => console.warn('[Claude workspace]', err.message));
 
 // ─── Animation loop ──────────────────────────────────────────────────────────
@@ -2086,18 +2126,12 @@ function animate() {
     const swayAmplitude = speaking ? 0.027 : 0.018;
     const sway = Math.sin(elapsed * (speaking ? 1.35 : 1.05)) * swayAmplitude;
 
-    if (boneHips) {
-      boneHips.rotation.z = THREE.MathUtils.lerp(boneHips.rotation.z, sway, 0.08);
-    }
-    if (boneSpine) {
-      boneSpine.rotation.z = THREE.MathUtils.lerp(boneSpine.rotation.z, sway * 0.5, 0.08);
-    }
+    if (boneHips) boneHips.rotation.z = THREE.MathUtils.lerp(boneHips.rotation.z, sway, 0.08);
+    if (boneSpine) boneSpine.rotation.z = THREE.MathUtils.lerp(boneSpine.rotation.z, sway * 0.5, 0.08);
 
     const emotionHeadMod =
-      activeEmotion === 'happy' || activeEmotion === 'playful'
-        ? 1.15
-        : activeEmotion === 'sad' || activeEmotion === 'lonely'
-          ? 0.7
+      activeEmotion === 'happy' || activeEmotion === 'playful' ? 1.15
+        : activeEmotion === 'sad' || activeEmotion === 'lonely' ? 0.7
           : 1.0;
 
     const headY = (
@@ -2161,47 +2195,3 @@ function animate() {
 }
 
 animate();
-/* ── Legacy duplicated Claude tail removed during workspace fix ──
-const PROJECTS_POLL_INTERVAL = 5000;
-
-let projectsResult = { projects: [] };
-
-async function pollClaudeProjects() {
-  if (!claudeProjectId) return;
-
-  const result = await window.nyra.listAgentProjects();
-
-  if (result.ok) {
-    projectsResult = result;
-  } else {
-    console.error('[Pipeline] Failed to list projects:', result.error);
-  }
-}
-
-setInterval(pollClaudeProjects, PROJECTS_POLL_INTERVAL);
-
-(async () => {
-  await pollClaudeProjects();
-
-  if (!claudeProjectId) {
-    claudeProjectId = projectsResult.projects[0]?.id || null;
-  } else {
-    const persistedExists = claudeProjectId && projectsResult.projects.some((project) => project.id === claudeProjectId);
-    claudeProjectId = persistedExists ? claudeProjectId : projectsResult.projects[0].id;
-  }
-  const sessionsResult = await window.nyra.listAgentSessions(claudeProjectId);
-
-  if (sessionsResult.ok) {
-    const activeSession = sessionsResult.sessions.find((s) => s.state === 'active');
-
-    if (activeSession) {
-      claudeSessionId = activeSession.id;
-      console.log('[Pipeline] Resumed active session:', claudeSessionId);
-    } else {
-      console.log('[Pipeline] No active session found, ready to start a new one');
-    }
-  } else {
-    console.error('[Pipeline] Failed to list sessions:', sessionsResult.error);
-  }
-})();
-*/

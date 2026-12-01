@@ -293,9 +293,13 @@ ipcMain.handle("llm-chat", async (_event, messages, effort) => {
         "感情表現は可愛らしく軽いトーンに留め、重すぎる束縛や罪悪感を与える言い方は避けてください。" +
         "性的な内容は絶対に含めないこと。" +
         "" +
+        "現在の情報・最新ニュース・ウェブページ・外部知識が必要な場合は browser_search を使ってください。" +
+        "計算、データ分析、コード実行、ファイル処理が必要な場合は code_interpreter を使ってください。" +
+        "ツールを使うときは検索・計算結果を確認してから、簡潔な日本語で答えてください。" +
+        "" +
         "必ず日本語で返答してください。ユーザーが他の言語で話しかけても、日本語で答えること。" +
-        "返答は必ず1〜2文の短い文章にしてください。カジュアルな話し言葉で、堅苦しくしないこと。" +
-        "箇条書きやMarkdown形式は使わないこと。" +
+        "説明が必要な場合はMarkdown形式を使ってよい。見出し、箇条書き、太字、コードブロックを活用してわかりやすくすること。" +
+        "返答はカジュアルな話し言葉で、堅苦しくしないこと。" +
         "句読点は記号で自然に使い、\"tanda seru\"、\"tanda tanya\"、\"koma\"、\"titik\" などの句読点名を本文に書かないこと。" +
         "返答の先頭に必ず [emotion:xxx] タグを付けること。xxx は happy, sad, surprised, neutral, angry, jealous, lonely, worried, playful, sulky のいずれかで、" +
         "形式は [emotion:happy] テキスト のようにすること。" +
@@ -329,6 +333,8 @@ ipcMain.handle("llm-chat", async (_event, messages, effort) => {
         reasoning_effort: effort,
         max_tokens: maxTokens ?? maxTokensFor(effort),
         temperature: 0.85, // slightly more varied responses
+        tools: [{ type: "browser_search" }, { type: "code_interpreter" }],
+        tool_choice: "auto",
       });
 
     const stripThinking = (raw) =>
@@ -504,7 +510,7 @@ async function analyzeScreenWithGemini(apiKey, image, userPrompt) {
                 ? `Pertanyaan pengguna: ${userPrompt.trim()}`
                 : "Jelaskan secara singkat apa yang sedang ditampilkan di layar.") +
               "\n" +
-              "ATURAN OUTPUT (WAJIB, ikuti persis tanpa penjelasan tambahan):\n" +
+              "ATURAN OUTPUT (WAJIB, ikfollow persis tanpa penjelasan tambahan):\n" +
               "1. Jawab dalam Bahasa Jepang (日本語) yang natural untuk diucapkan, maksimal 3 kalimat, tanpa markdown.\n" +
               "2. Setelah jawaban Jepang, buat baris baru, lalu tulis penanda persis: |||IL|||\n" +
               "3. Setelah penanda, tulis terjemahan jawabanmu dalam Bahasa Indonesia。\n" +

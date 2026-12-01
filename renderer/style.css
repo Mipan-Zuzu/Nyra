@@ -425,3 +425,43 @@ html, body {
   background: #fff;
   color: #111;
 }
+.msg-main.markdown > :first-child { margin-top: 0; }
+.msg-main.markdown > :last-child { margin-bottom: 0; }
+.msg-main.markdown p { margin: 0 0 6px; }
+.msg-main.markdown h1,
+.msg-main.markdown h2,
+.msg-main.markdown h3,
+.msg-main.markdown h4 { margin: 8px 0 4px; line-height: 1.25; }
+.msg-main.markdown h1 { font-size: 1.35em; }
+.msg-main.markdown h2 { font-size: 1.22em; }
+.msg-main.markdown h3 { font-size: 1.12em; }
+.msg-main.markdown ul,
+.msg-main.markdown ol { margin: 4px 0 6px; padding-left: 22px; }
+.msg-main.markdown li { margin: 2px 0; }
+.msg-main.markdown blockquote {
+  margin: 6px 0;
+  padding-left: 10px;
+  border-left: 3px solid rgba(200, 170, 255, 0.55);
+  color: #d9c8ff;
+}
+.msg-main.markdown code {
+  padding: 1px 4px;
+  border-radius: 5px;
+  background: rgba(180, 130, 255, 0.14);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 0.88em;
+}
+.msg-main.markdown pre {
+  margin: 6px 0;
+  padding: 8px;
+  overflow-x: auto;
+  border: 1px solid rgba(200, 170, 255, 0.18);
+  border-radius: 8px;
+  background: rgba(20, 10, 35, 0.75);
+}
+.msg-main.markdown pre code { padding: 0; background: transparent; }
+.msg-main.markdown a { color: #caaaff; text-decoration: underline; }
+.msg-main.markdown table { border-collapse: collapse; margin: 6px 0; font-size: 0.9em; }
+.msg-main.markdown th,
+.msg-main.markdown td { border: 1px solid rgba(200, 170, 255, 0.25); padding: 4px 6px; }
+.msg-main.markdown hr { border: 0; border-top: 1px solid rgba(200, 170, 255, 0.25); }
